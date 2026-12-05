@@ -309,3 +309,49 @@ def test_the_command_line_registers_lists_and_revokes(client, tmp_path, capsys):
     assert agent_identity.main(["add", str(tmp_path / "missing.pub"), "--label", "x"]) == 1
     assert agent_identity.main(["nonsense"]) == 2
     assert db.get_audit_log(event_type="agent_key.registered")
+
+
+# -- what a reviewer sees ------------------------------------------------------------------------
+
+VIEWER = {"X-Api-Key": "rita-secret"}
+
+
+async def test_the_reviewer_sees_the_mode_the_keys_and_the_failed_checks(client, agent):
+    await _send(client, {})
+    await _send(client, _signed(agent), api_key="other-secret")
+    agent_identity.revoke(agent[1], "laptop lost")
+    seen = (await client.get("/api/agent-identity", headers=VIEWER)).json()
+    assert seen["mode"] == "required"
+    assert [(k["agent"], k["keyid"], k["revoked_reason"]) for k in seen["keys"]] == [
+        ("billing", agent[1], "laptop lost")
+    ]
+    assert "public_key" not in json.dumps(seen) and "BEGIN" not in json.dumps(seen)
+    newest, older = seen["failures"]
+    assert (newest["agent"], newest["keyid"], newest["refused"]) == ("other", agent[1], True)
+    assert "different agent" in newest["reason"]
+    assert (older["agent"], older["keyid"]) == ("billing", "") and "not signed" in older["reason"]
+
+
+async def test_warnings_are_listed_as_let_through(client, agent, monkeypatch):
+    monkeypatch.setenv("ESCROW_AGENT_SIGNATURES", "warn")
+    await _send(client, {})
+    seen = (await client.get("/api/agent-identity", headers=VIEWER)).json()
+    assert seen["mode"] == "warn" and [f["refused"] for f in seen["failures"]] == [False]
+
+
+async def test_an_agent_cannot_read_the_identity_overview(client, agent):
+    assert (await client.get("/api/agent-identity")).status_code == 401
+    r = await client.get("/api/agent-identity", headers={"X-Api-Key": "billing-secret"})
+    assert r.status_code == 403
+
+
+async def test_a_failed_check_tells_open_dashboards(client, agent):
+    from proxy import events
+
+    queue = asyncio.Queue()
+    events._subscribers.append(queue)
+    try:
+        await _send(client, {})
+    finally:
+        events._subscribers.remove(queue)
+    assert json.loads(queue.get_nowait()) == {"type": "agent_signature_failed", "enforced": True}

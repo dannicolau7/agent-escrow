@@ -12,6 +12,7 @@ from . import checkpoint as _checkpoint
 from . import db
 from . import metrics as _metrics
 from . import receipt as _receipt
+from . import settings as _settings
 from .auth import require_admin, require_approver, require_viewer
 from .db import get_audit_log, get_pending_actions, get_resolved_history
 from .events import broadcast, subscribe
@@ -108,6 +109,42 @@ def list_audit(
 ):
     db.ensure_db()
     return get_audit_log(limit=limit, action_id=action_id, event_type=event_type)
+
+
+@router.get("/api/agent-identity", dependencies=[Depends(require_viewer)])
+def agent_identity_overview(limit: int = Query(25, ge=1, le=200)):
+    """Whether agents must sign, which keys are registered, and the latest failed checks.
+
+    Public keys are left out: the reviewer needs to know which agent has a key, not the key.
+    """
+    db.ensure_db()
+    failures = []
+    for event_type in ("agent.signature_rejected", "agent.signature_warning"):
+        for row in get_audit_log(limit=limit, event_type=event_type):
+            raw = row.get("detail")
+            detail: dict = raw if isinstance(raw, dict) else {}
+            failures.append(
+                {
+                    "id": row["id"],
+                    "at": row["created_at"],
+                    "agent": row.get("actor") or "",
+                    "keyid": str(detail.get("keyid") or ""),
+                    "reason": str(detail.get("reason") or ""),
+                    "refused": event_type == "agent.signature_rejected",
+                }
+            )
+    failures.sort(key=lambda f: f["id"], reverse=True)
+    keys = [
+        {
+            "keyid": k["keyid"],
+            "agent": k["label"],
+            "registered_at": k["created_at"],
+            "revoked_at": k["revoked_at"],
+            "revoked_reason": k["revoked_reason"],
+        }
+        for k in db.list_agent_keys()
+    ]
+    return {"mode": _settings.agent_signature_mode(), "keys": keys, "failures": failures[:limit]}
 
 
 @router.get("/api/audit/export", dependencies=[Depends(require_admin)])

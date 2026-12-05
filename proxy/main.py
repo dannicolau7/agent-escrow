@@ -147,6 +147,7 @@ def _check_agent_signature(request: Request, raw: bytes) -> JSONResponse | None:
     log.warning(
         "agent.signature_failed", extra={"actor": actor, "keyid": keyid, "reason": problem, "enforced": enforced}
     )
+    broadcast("agent_signature_failed", {"enforced": enforced})
     schedule(notify_agent_signature(reason=problem, actor=actor, keyid=keyid, enforced=enforced))
     if not enforced:
         return None
