@@ -1,3 +1,6 @@
+'use client'
+
+import { useState } from 'react'
 import type { AgentIdentity } from '@/types'
 
 const MODE: Record<AgentIdentity['mode'], { label: string; cls: string; note: string }> = {
@@ -25,10 +28,42 @@ function when(iso: string): string {
 
 // Everything shown here is rendered as text by React. Agent-supplied values (the key id a
 // request claimed) are never placed in HTML.
-export default function AgentIdentityPanel({ data }: { data: AgentIdentity | null }) {
+// A change returns null when it worked, or the sentence to show the person.
+type Change = Promise<string | null>
+
+interface Props {
+  data: AgentIdentity | null
+  onRegister?: (agent: string, publicKey: string) => Change
+  onRevoke?: (keyid: string, reason: string) => Change
+}
+
+export default function AgentIdentityPanel({ data, onRegister, onRevoke }: Props) {
+  const [agent, setAgent] = useState('')
+  const [publicKey, setPublicKey] = useState('')
+  const [revoking, setRevoking] = useState<string | null>(null)
+  const [reason, setReason] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
+
   if (!data) return null
   const mode = MODE[data.mode] ?? MODE.off
-  if (data.mode === 'off' && data.keys.length === 0 && data.failures.length === 0) {
+  const manage = Boolean(data.can_manage && onRegister && onRevoke)
+  const agents = data.agents ?? []
+  const chosen = agent || agents[0] || ''
+
+  const run = async (change: Change, done: string, after: () => void) => {
+    setBusy(true)
+    setError(null)
+    setNotice(null)
+    const problem = await change
+    setBusy(false)
+    if (problem) { setError(problem); return }
+    setNotice(done)
+    after()
+  }
+
+  if (!manage && data.mode === 'off' && data.keys.length === 0 && data.failures.length === 0) {
     return (
       <p className="text-gray-600 text-sm">
         Agent signatures are off. Agents are known by their API key alone.
@@ -98,6 +133,7 @@ export default function AgentIdentityPanel({ data }: { data: AgentIdentity | nul
                   <th className="px-4 py-3 font-medium">Key id</th>
                   <th className="px-4 py-3 font-medium">Registered</th>
                   <th className="px-4 py-3 font-medium">State</th>
+                  {manage && <th className="px-4 py-3 font-medium"><span className="sr-only">Change</span></th>}
                 </tr>
               </thead>
               <tbody>
@@ -110,11 +146,116 @@ export default function AgentIdentityPanel({ data }: { data: AgentIdentity | nul
                       {k.revoked_at ? `Revoked ${when(k.revoked_at)}` : 'In use'}
                       {k.revoked_reason && <span className="block text-gray-500">{k.revoked_reason}</span>}
                     </td>
+                    {manage && (
+                      <td className="px-4 py-3 text-right">
+                        {!k.revoked_at && revoking !== k.keyid && (
+                          <button
+                            type="button"
+                            onClick={() => { setRevoking(k.keyid); setReason(''); setError(null); setNotice(null) }}
+                            className="rounded border border-red-800 px-3 py-1.5 text-xs text-red-300 hover:bg-red-950"
+                          >
+                            Revoke
+                          </button>
+                        )}
+                        {revoking === k.keyid && (
+                          <form
+                            className="flex flex-wrap items-center justify-end gap-2"
+                            onSubmit={(e) => {
+                              e.preventDefault()
+                              if (!onRevoke || !reason.trim()) return
+                              run(onRevoke(k.keyid, reason.trim()), `Revoked the key for ${k.agent}.`, () => setRevoking(null))
+                            }}
+                          >
+                            <label className="sr-only" htmlFor={`revoke-${k.keyid}`}>Why this key is being revoked</label>
+                            <input
+                              id={`revoke-${k.keyid}`}
+                              value={reason}
+                              onChange={(e) => setReason(e.target.value)}
+                              maxLength={200}
+                              autoFocus
+                              placeholder="Why? (kept in the audit log)"
+                              className="w-56 rounded border border-gray-700 bg-gray-950 px-2 py-1.5 text-xs text-white"
+                            />
+                            <button
+                              type="submit"
+                              disabled={busy || !reason.trim()}
+                              className="rounded bg-red-700 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-40"
+                            >
+                              Revoke for good
+                            </button>
+                            <button type="button" onClick={() => setRevoking(null)} className="px-2 py-1.5 text-xs text-gray-400">
+                              Cancel
+                            </button>
+                          </form>
+                        )}
+                      </td>
+                    )}
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
+        )}
+
+        {error && <p role="alert" className="mt-3 text-sm text-red-300">{error}</p>}
+        {notice && <p role="status" className="mt-3 text-sm text-green-300">{notice}</p>}
+
+        {manage && (
+          <form
+            className="mt-4 space-y-3 rounded-lg border border-gray-800 p-4"
+            onSubmit={(e) => {
+              e.preventDefault()
+              if (!onRegister || !chosen || !publicKey.trim()) return
+              if (publicKey.includes('PRIVATE KEY')) {
+                // Stopped here, so the private key is never sent anywhere.
+                setPublicKey('')
+                setNotice(null)
+                setError('That is a private key, so it was not sent. Paste the public key (the .pub file) instead.')
+                return
+              }
+              run(onRegister(chosen, publicKey.trim()), `Registered a signing key for ${chosen}.`, () => setPublicKey(''))
+            }}
+          >
+            <h4 className="text-sm font-semibold text-white">Register a signing key</h4>
+            {agents.length === 0 ? (
+              <p className="text-sm text-gray-500">No agent API key is configured, so there is no agent to register a key for.</p>
+            ) : (
+              <>
+                <div>
+                  <label htmlFor="agent-key-agent" className="block text-xs text-gray-400 mb-1">Agent</label>
+                  <select
+                    id="agent-key-agent"
+                    value={chosen}
+                    onChange={(e) => setAgent(e.target.value)}
+                    className="rounded border border-gray-700 bg-gray-950 px-2 py-1.5 text-sm text-white"
+                  >
+                    {agents.map((a) => <option key={a} value={a}>{a}</option>)}
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="agent-key-pem" className="block text-xs text-gray-400 mb-1">
+                    Public key (the .pub file). Never paste the private key: it stays on the agent&apos;s machine.
+                  </label>
+                  <textarea
+                    id="agent-key-pem"
+                    value={publicKey}
+                    onChange={(e) => setPublicKey(e.target.value)}
+                    rows={4}
+                    spellCheck={false}
+                    placeholder="-----BEGIN PUBLIC KEY-----"
+                    className="w-full rounded border border-gray-700 bg-gray-950 px-2 py-1.5 font-mono text-xs text-white"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={busy || !publicKey.trim()}
+                  className="rounded bg-blue-600 px-4 py-2 text-sm font-semibold text-white disabled:opacity-40"
+                >
+                  Register key
+                </button>
+              </>
+            )}
+          </form>
         )}
       </div>
     </div>

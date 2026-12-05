@@ -104,7 +104,7 @@ export default function Dashboard() {
             fetchPending()
             fetchHistory()
             setLastRefresh(new Date().toLocaleTimeString())
-          } else if (msg.type === 'agent_signature_failed') {
+          } else if (msg.type === 'agent_signature_failed' || msg.type === 'agent_keys_changed') {
             fetchIdentity()
           }
         } catch {}
@@ -150,6 +150,23 @@ export default function Dashboard() {
   // -------------------------------------------------------------------------
   // Actions
   // -------------------------------------------------------------------------
+
+  // Register or revoke an agent signing key. Returns null when it worked, or what to tell the person.
+  const changeAgentKey = useCallback(async (path: string, body: Record<string, string>): Promise<string | null> => {
+    try {
+      const r = await fetch(`${API}${path}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders(key) },
+        body: JSON.stringify(body),
+      })
+      if (r.ok) { fetchIdentity(); return null }
+      if (r.status === 403) return 'Your key is not allowed to change signing keys (admin role required).'
+      const err = await r.json().catch(() => ({} as { detail?: unknown }))
+      return typeof err.detail === 'string' ? err.detail : `The change was not made (HTTP ${r.status}).`
+    } catch {
+      return 'Network error: the change was not sent.'
+    }
+  }, [key, fetchIdentity])
 
   // Resolve an action and only remove its card once the server confirms.
   const resolve = useCallback(async (id: string, decision: 'APPROVED' | 'REJECTED', reason?: string) => {
@@ -368,7 +385,11 @@ export default function Dashboard() {
             <h2 className="text-xs font-semibold text-gray-500 uppercase tracking-widest mb-5">
               Agent Signatures
             </h2>
-            <AgentIdentityPanel data={identity} />
+            <AgentIdentityPanel
+              data={identity}
+              onRegister={(agent, publicKey) => changeAgentKey('/api/agent-keys', { agent, public_key: publicKey })}
+              onRevoke={(keyid, reason) => changeAgentKey(`/api/agent-keys/${encodeURIComponent(keyid)}/revoke`, { reason })}
+            />
           </section>
         )}
 
