@@ -236,6 +236,8 @@ export ESCROW_AGENT_KEYID=...                     # printed when the key was reg
 python -m proxy.signer                            # agent address: http://127.0.0.1:4010/mcp
 ```
 
+The same signer is also one program with nothing to install, for a machine with no Python (`signer/`, written in Go with its standard library only). Build it with `make signer`, or `cd signer && ./build-all.sh dist` for Linux, macOS and Windows; publishing a release attaches those files and a `SHA256SUMS` to check them against. Set the same variables and run `./escrow-signer`. Both signers behave the same, and the tests run the program against a real proxy that requires signatures.
+
 The signer adds the API key and a fresh signature to each request and passes the answer back as it arrives, including the progress stream of a held call. The agent needs no key and no code change. It listens on `127.0.0.1` only: whatever can reach that port can act as the agent, so on a shared machine set `SIGNER_LOCAL_TOKEN` and give the agent `Authorization: Bearer <that token>`. It refuses to send the API key over plain http to another machine.
 
 Refused, written to the audit log (`agent.signature_rejected`) and sent to Slack and the webhook:

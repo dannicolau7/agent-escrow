@@ -4,7 +4,7 @@ PY     ?= $(VENV)/bin/python
 PORT   ?= 4000
 UPPORT ?= 4101
 
-.PHONY: help install dev demo test e2e lint fmt check ui clean
+.PHONY: help install dev demo test e2e lint fmt check ui signer clean
 
 help:  ## Show this help
 	@grep -E '^[a-z0-9]+:.*##' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-8s %s\n", $$1, $$2}'
@@ -53,7 +53,13 @@ fmt:  ## Auto-fix lint and format
 	$(VENV)/bin/ruff format .
 
 check: lint  ## Everything CI runs (lint, types, all tests)
+	@if command -v go >/dev/null 2>&1; then \
+	  cd signer && test -z "$$(gofmt -l .)" && go vet ./... && go test ./...; \
+	else echo "Go is not installed: the signer program's tests were skipped (CI runs them)"; fi
 	$(PY) -m pytest
+
+signer:  ## Build the signer program for this machine into signer/escrow-signer
+	cd signer && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o escrow-signer .
 
 ui:  ## Build the dashboard into web/out
 	cd web && npm run build

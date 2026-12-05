@@ -21,6 +21,12 @@ jobs:
             proxy/requirements.txt
             requirements-dev.txt
 
+      # The end-to-end tests build the signer program (signer/) and run it against the proxy.
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+
       - name: Install dependencies
         run: pip install -r requirements-dev.txt
 
@@ -83,3 +89,28 @@ jobs:
 
       - name: Build image
         run: docker build -t agent-escrow:ci .
+
+  signer:
+    name: Signer program (Go)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: signer
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+
+      - name: Format and vet
+        run: |
+          test -z "$(gofmt -l .)" || { gofmt -l .; echo "run: gofmt -w signer"; exit 1; }
+          go vet ./...
+
+      - name: Tests
+        run: go test -race ./...
+
+      - name: Builds for every platform we publish
+        run: ./build-all.sh /tmp/signer-builds

@@ -1,6 +1,6 @@
 # AgentEscrow — Roadmap & Tracking
 
-_Last updated: 2026-12-05 (signing keys can be registered and revoked in the dashboard)_
+_Last updated: 2026-12-05 (the signer is also one program with nothing to install)_
 
 ## Now
 
@@ -41,7 +41,8 @@ _Last updated: 2026-12-05 (signing keys can be registered and revoked in the das
 - **Agent signatures:** with `ESCROW_AGENT_SIGNATURES=required` every `POST /mcp` must carry an HTTP Message Signature (RFC 9421, Ed25519) from a key registered for that agent. Unsigned, unknown, revoked, forged, altered, replayed and expired requests are refused, audited and alerted. `warn` records without refusing.
   - [x] **Dashboard view.** Failed checks and registered keys are shown under "Agent Signatures" (`GET /api/agent-identity`). An admin can register and revoke keys there too (`POST /api/agent-keys`, `POST /api/agent-keys/{keyid}/revoke`); viewers and approvers only see the list.
   - [x] **Signing for agents not written in Python.** `python -m proxy.signer` runs beside the agent and signs for it. Tried with the unchanged demo agent against a proxy that requires signatures: reads passed, three held calls waited for approval through it and ran.
-  - [ ] **The signer needs Python on the agent's machine.** A single-file build, or a container image, would remove that.
+  - [x] **A signer with nothing to install.** `signer/` is the same signer as one Go program (standard library only). CI builds it for Linux, macOS and Windows and runs it against a real proxy that requires signatures; publishing a release attaches the files and their checksums.
+  - [ ] **The signer program is not signed or notarized.** macOS and Windows will warn on first run until it is. No release has been published yet, so until the first one it has to be built from source.
   - [ ] **Key storage.** The private key is a file. An agent on a server should keep it in a key store that signs without giving the key out.
   - [ ] **Tried with a real agent framework.** Checked with our own client only.
 

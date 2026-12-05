@@ -28,3 +28,8 @@ escrow_scrape_key.txt
 .phone-access.txt
 audit-signing.key*
 *.key
+
+# Built signer program
+signer/escrow-signer
+signer/escrow-signer.exe
+dist/
