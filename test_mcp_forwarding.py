@@ -27,6 +27,7 @@ from httpx import ASGITransport, AsyncClient
 
 import proxy.forwarder as forwarder_module
 import proxy.notifications as notif_module
+from conftest import wait_until_held
 from proxy import db
 from proxy.config import classify_tool_call
 from proxy.main import app
@@ -600,7 +601,7 @@ async def test_rbac_approver_can_resolve(client, monkeypatch):
             headers={"X-Api-Key": "sk_agent"},
         )
     )
-    await asyncio.sleep(0.05)
+    await wait_until_held()
 
     pending = (await client.get("/api/pending", headers={"X-Api-Key": "sk_approver"})).json()
     assert len(pending) == 1
@@ -688,7 +689,7 @@ async def test_rbac_resolved_by_recorded(client, monkeypatch):
             headers={"X-Api-Key": "sk_agent"},
         )
     )
-    await asyncio.sleep(0.05)
+    await wait_until_held()
 
     pending = (await client.get("/api/pending", headers={"X-Api-Key": "sk_alice"})).json()
     action_id = pending[0]["id"]
@@ -743,7 +744,7 @@ async def test_audit_action_created_on_escrow(client):
             },
         )
     )
-    await asyncio.sleep(0.05)
+    await wait_until_held()
 
     pending = (await client.get("/api/pending")).json()
     action_id = pending[0]["id"]
@@ -770,7 +771,7 @@ async def test_audit_action_approved(client):
             },
         )
     )
-    await asyncio.sleep(0.05)
+    await wait_until_held()
 
     pending = (await client.get("/api/pending")).json()
     action_id = pending[0]["id"]
@@ -795,7 +796,7 @@ async def test_audit_action_rejected_with_reason(client):
             },
         )
     )
-    await asyncio.sleep(0.05)
+    await wait_until_held()
 
     pending = (await client.get("/api/pending")).json()
     action_id = pending[0]["id"]
@@ -848,7 +849,7 @@ async def test_audit_submitted_by_in_pending_actions(client, monkeypatch):
             headers={"X-Api-Key": "sk_bot"},
         )
     )
-    await asyncio.sleep(0.05)
+    await wait_until_held()
 
     # Switch to admin key to read pending
     monkeypatch.delenv("ESCROW_KEYS")
@@ -871,7 +872,7 @@ async def test_audit_endpoint_filters_by_event_type(client):
             },
         )
     )
-    await asyncio.sleep(0.05)
+    await wait_until_held()
     pending = (await client.get("/api/pending")).json()
     action_id = pending[0]["id"]
     await client.post("/api/resolve", json={"action_id": action_id, "decision": "APPROVED"})
@@ -908,7 +909,7 @@ async def test_metrics_pending_count(client):
             },
         )
     )
-    await asyncio.sleep(0.05)
+    await wait_until_held()
 
     body = (await client.get("/metrics")).text
     assert "escrow_pending_count 1" in body
@@ -934,7 +935,7 @@ async def test_metrics_actions_total_labels(client):
                 },
             )
         )
-        await asyncio.sleep(0.05)
+        await wait_until_held()
         pending = (await client.get("/api/pending")).json()
         await client.post("/api/resolve", json={"action_id": pending[0]["id"], "decision": "APPROVED"})
         await t
@@ -950,7 +951,7 @@ async def test_metrics_actions_total_labels(client):
             },
         )
     )
-    await asyncio.sleep(0.05)
+    await wait_until_held()
     pending = (await client.get("/api/pending")).json()
     await client.post(
         "/api/resolve", json={"action_id": pending[0]["id"], "decision": "REJECTED", "rejection_reason": "no"}
@@ -975,7 +976,7 @@ async def test_metrics_latency_nonzero_after_resolution(client):
             },
         )
     )
-    await asyncio.sleep(0.05)
+    await wait_until_held()
     pending = (await client.get("/api/pending")).json()
     await client.post("/api/resolve", json={"action_id": pending[0]["id"], "decision": "APPROVED"})
     await t
@@ -1001,7 +1002,7 @@ async def test_metrics_audit_events_appear(client):
             },
         )
     )
-    await asyncio.sleep(0.05)
+    await wait_until_held()
     pending = (await client.get("/api/pending")).json()
     await client.post("/api/resolve", json={"action_id": pending[0]["id"], "decision": "APPROVED"})
     await t
