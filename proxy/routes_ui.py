@@ -8,12 +8,13 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
+from . import agent_identity as _agent_identity
 from . import checkpoint as _checkpoint
 from . import db
 from . import metrics as _metrics
 from . import receipt as _receipt
 from . import settings as _settings
-from .auth import require_admin, require_approver, require_viewer
+from .auth import load_keys, require_admin, require_approver, require_viewer
 from .db import get_audit_log, get_pending_actions, get_resolved_history
 from .events import broadcast, subscribe
 from .logs import log
@@ -112,7 +113,7 @@ def list_audit(
 
 
 @router.get("/api/agent-identity", dependencies=[Depends(require_viewer)])
-def agent_identity_overview(limit: int = Query(25, ge=1, le=200)):
+def agent_identity_overview(request: Request, limit: int = Query(25, ge=1, le=200)):
     """Whether agents must sign, which keys are registered, and the latest failed checks.
 
     Public keys are left out: the reviewer needs to know which agent has a key, not the key.
@@ -144,7 +145,68 @@ def agent_identity_overview(limit: int = Query(25, ge=1, le=200)):
         }
         for k in db.list_agent_keys()
     ]
-    return {"mode": _settings.agent_signature_mode(), "keys": keys, "failures": failures[:limit]}
+    return {
+        "mode": _settings.agent_signature_mode(),
+        "keys": keys,
+        "failures": failures[:limit],
+        # Labels only, never the API keys themselves: what a signing key can be registered for.
+        "agents": sorted({info.label for info in load_keys().values() if info.role == "agent"}),
+        "can_manage": getattr(request.state, "role", None) == "admin",
+    }
+
+
+class AgentKeyRequest(BaseModel):
+    agent: str
+    public_key: str
+
+
+class AgentKeyRevokeRequest(BaseModel):
+    reason: str
+
+
+@router.post("/api/agent-keys", dependencies=[Depends(require_admin)], status_code=201)
+def register_agent_key(req: AgentKeyRequest, request: Request):
+    """Register an agent's public signing key. Only the public half ever comes here."""
+    if len(req.public_key) > 4096:
+        raise HTTPException(status_code=400, detail="that is not a public key in PEM form")
+    if "PRIVATE KEY" in req.public_key:
+        # Refuse without storing or echoing it; the person has to treat that key as exposed.
+        raise HTTPException(
+            status_code=400,
+            detail="That is a private key. Paste the public key only, and make a new pair: this one has left the agent's machine.",
+        )
+    agent = req.agent.strip()
+    if agent not in {info.label for info in load_keys().values() if info.role == "agent"}:
+        raise HTTPException(status_code=400, detail="No agent API key has that label.")
+    try:
+        keyid = _agent_identity.register(
+            req.public_key,
+            agent,
+            actor=getattr(request.state, "key_label", None) or "unknown",
+            ip_address=request.client.host if request.client else None,
+        )
+    except _agent_identity.IdentityError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    broadcast("agent_keys_changed", {})
+    return {"keyid": keyid, "agent": agent}
+
+
+@router.post("/api/agent-keys/{keyid}/revoke", dependencies=[Depends(require_admin)])
+def revoke_agent_key(keyid: str, req: AgentKeyRevokeRequest, request: Request):
+    """Stop accepting a signing key, at once. A revoked key stays listed and cannot be brought back."""
+    if not req.reason.strip():
+        raise HTTPException(status_code=400, detail="Say why the key is being revoked.")
+    try:
+        _agent_identity.revoke(
+            keyid,
+            req.reason,
+            actor=getattr(request.state, "key_label", None) or "unknown",
+            ip_address=request.client.host if request.client else None,
+        )
+    except _agent_identity.IdentityError as exc:
+        raise HTTPException(status_code=404, detail="No key that is still in use has that id.") from exc
+    broadcast("agent_keys_changed", {})
+    return {"keyid": keyid, "revoked": True}
 
 
 @router.get("/api/audit/export", dependencies=[Depends(require_admin)])

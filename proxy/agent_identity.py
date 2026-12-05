@@ -182,7 +182,7 @@ def verify(method: str, authority: str, path: str, body: bytes, headers: Any, ag
 # -- registering keys ------------------------------------------------------------------------
 
 
-def register(public_pem: str, label: str) -> str:
+def register(public_pem: str, label: str, actor: str = "cli", ip_address: str | None = None) -> str:
     """Register a public key for an agent label. Returns its key id."""
     label = label.strip()
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", label):
@@ -198,15 +198,20 @@ def register(public_pem: str, label: str) -> str:
     db.ensure_db()
     if not db.add_agent_key(keyid, label, public_pem.strip() + "\n"):
         raise IdentityError(f"that key is already registered (key id {keyid})")
-    db.insert_audit_log("agent_key.registered", actor="cli", detail={"keyid": keyid, "label": label})
+    db.insert_audit_log(
+        "agent_key.registered", actor=actor, ip_address=ip_address, detail={"keyid": keyid, "label": label}
+    )
     return keyid
 
 
-def revoke(keyid: str, reason: str) -> None:
+def revoke(keyid: str, reason: str, actor: str = "cli", ip_address: str | None = None) -> None:
     db.ensure_db()
-    if not db.revoke_agent_key(keyid, reason.strip()[:200]):
+    reason = reason.strip()[:200]
+    if not db.revoke_agent_key(keyid, reason):
         raise IdentityError(f"no key that is still in use has the id {keyid}")
-    db.insert_audit_log("agent_key.revoked", actor="cli", detail={"keyid": keyid, "reason": reason.strip()[:200]})
+    db.insert_audit_log(
+        "agent_key.revoked", actor=actor, ip_address=ip_address, detail={"keyid": keyid, "reason": reason}
+    )
 
 
 def main(argv: list[str]) -> int:

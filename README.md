@@ -153,6 +153,8 @@ Shipped rules hold destructive SQL (`DROP`, `DELETE`, … → CRITICAL; `INSERT`
 | `GET` | `/api/audit/verify` | admin | Recompute the audit hash chain |
 | `GET` | `/api/audit/checkpoint` | admin | Signed checkpoint of the audit log (needs `ESCROW_AUDIT_SIGNING_KEY`) |
 | `GET` | `/api/agent-identity` | viewer | Agent signature mode, registered signing keys (no key material) and the latest failed checks |
+| `POST` | `/api/agent-keys` | admin | Register an agent's public signing key: `{"agent": label, "public_key": PEM}`. A private key is refused |
+| `POST` | `/api/agent-keys/{keyid}/revoke` | admin | Revoke a signing key at once: `{"reason": "..."}`. A revoked key cannot be brought back |
 | `GET` | `/api/actions/{id}/receipt` | viewer | Signed receipt that a reviewer approved this exact call (needs `ESCROW_AUDIT_SIGNING_KEY`) |
 | `GET` | `/metrics` | viewer | Prometheus metrics |
 | `GET` | `/health` | public | Liveness check |
@@ -213,6 +215,8 @@ export ESCROW_AGENT_SIGNATURES=required    # then refuse
 python -m proxy.agent_identity list
 python -m proxy.agent_identity revoke KEYID --reason "laptop lost"   # takes effect at once
 ```
+
+An admin can also register and revoke keys in the dashboard, under "Agent Signatures": paste the public key (the `.pub` file) and pick the agent. The private key never goes to the proxy; the dashboard stops it before it is sent and the proxy refuses it. Both changes are written to the audit log with the admin's key label. Viewers and approvers see the list but cannot change it.
 
 The agent adds three headers to each `POST /mcp` (an HTTP Message Signature, RFC 9421, Ed25519). `proxy.agent_identity.sign_request(...)` builds them in Python; `scripts/demo_agent.py` uses it when `ESCROW_AGENT_SIGNING_KEY` (path to the private key) and `ESCROW_AGENT_KEYID` are set.
 

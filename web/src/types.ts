@@ -34,4 +34,7 @@ export interface AgentIdentity {
     reason: string
     refused: boolean
   }[]
+  // Absent from a proxy older than the key management routes.
+  agents?: string[]
+  can_manage?: boolean
 }
