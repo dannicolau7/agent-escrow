@@ -222,6 +222,18 @@ Signature-Input: sig1=("@method" "@authority" "@path" "content-digest");created=
 Signature:       sig1=:<base64 signature>:
 ```
 
+**An agent that cannot sign** (most MCP clients cannot add computed headers) uses the local signer. Run it on the agent's machine and point the agent at it:
+
+```bash
+export ESCROW_URL=https://escrow.example.com
+export ESCROW_AGENT_KEY=...                       # the agent's API key
+export ESCROW_AGENT_SIGNING_KEY=billing.key       # its private key
+export ESCROW_AGENT_KEYID=...                     # printed when the key was registered
+python -m proxy.signer                            # agent address: http://127.0.0.1:4010/mcp
+```
+
+The signer adds the API key and a fresh signature to each request and passes the answer back as it arrives, including the progress stream of a held call. The agent needs no key and no code change. It listens on `127.0.0.1` only: whatever can reach that port can act as the agent, so on a shared machine set `SIGNER_LOCAL_TOKEN` and give the agent `Authorization: Bearer <that token>`. It refuses to send the API key over plain http to another machine.
+
 Refused, written to the audit log (`agent.signature_rejected`) and sent to Slack and the webhook:
 
 | Request | Why it fails |
@@ -242,7 +254,7 @@ What it does and does not do:
 - Clocks must agree to within a minute. Behind a proxy that rewrites `Host`, set `ESCROW_PUBLIC_AUTHORITY`.
 - `warn` records `agent.signature_warning` and lets the call through. Use it to roll out, not to run.
 - The dashboard lists failed checks and registered keys under "Agent Signatures", and updates as they happen.
-- It is our own use of a public standard. An agent has to be given the key and the few lines that sign; no agent framework does this for you yet.
+- It is our own use of a public standard. No agent framework signs for you yet: use `sign_request` in Python, or the local signer for anything else.
 
 ## Reviewer dashboard
 
@@ -265,6 +277,7 @@ agent-escrow/
 │   ├── routes_ui.py      # Reviewer API, audit export, metrics
 │   ├── auth.py           # API keys and roles
 │   ├── agent_identity.py # Agent signing keys and signature checks
+│   ├── signer.py         # Local signer that runs beside an agent
 │   ├── config.py         # Risk classifier
 │   ├── arg_rules.py      # Argument rules (hold/allow on arguments)
 │   ├── policies.yaml     # Classification rules
