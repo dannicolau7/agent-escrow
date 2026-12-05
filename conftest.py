@@ -19,3 +19,21 @@ for var in (
     "ESCROW_PUBLIC_AUTHORITY",
 ):
     os.environ.pop(var, None)
+
+
+async def wait_until_held(count: int = 1, seconds: float = 5.0) -> None:
+    """Wait until a call is held for review, instead of sleeping a fixed time and hoping.
+
+    A fixed 50 ms was usually enough and sometimes not, on a loaded CI runner. This returns as
+    soon as the database has `count` pending actions, and fails loudly if they do not appear.
+    """
+    import asyncio
+
+    from proxy import db
+
+    waited = 0.0
+    while len(db.get_pending_actions()) < count:
+        if waited >= seconds:
+            raise AssertionError(f"fewer than {count} call(s) were held for review within {seconds} seconds")
+        await asyncio.sleep(0.01)
+        waited += 0.01
