@@ -43,6 +43,7 @@ Each one is covered by tests in `test_audit_fixes.py`, `test_hold_modes.py`, `te
 | Upstream MCP client (Streamable HTTP, SSE) | `proxy/forwarder.py` |
 | Keys and roles | `proxy/auth.py` |
 | Agent signing keys, signature checks | `proxy/agent_identity.py` |
+| Local signer run beside an agent (never forwards the agent's own `Authorization`; `127.0.0.1` only) | `proxy/signer.py` |
 | Risk classifier + rules | `proxy/config.py`, `proxy/arg_rules.py`, `proxy/policies.yaml` |
 | Storage, audit chain | `proxy/db.py` |
 | Reviewer API, export, metrics route | `proxy/routes_ui.py` |
