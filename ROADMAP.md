@@ -39,7 +39,7 @@ _Last updated: 2026-11-25 (agent signatures added)_
 ## Done the week of 2026-11-23
 
 - **Agent signatures:** with `ESCROW_AGENT_SIGNATURES=required` every `POST /mcp` must carry an HTTP Message Signature (RFC 9421, Ed25519) from a key registered for that agent. Unsigned, unknown, revoked, forged, altered, replayed and expired requests are refused, audited and alerted. `warn` records without refusing.
-  - [ ] **Dashboard view.** Refusals are in the audit log and alerts only. Show them, and the registered keys, in the dashboard.
+  - [x] **Dashboard view.** Failed checks and registered keys are shown under "Agent Signatures" (`GET /api/agent-identity`). Registering and revoking keys is still command line only.
   - [ ] **Signing for agents not written in Python.** Only a Python helper exists. Add a small TypeScript one, or a local signing sidecar the agent sends through.
   - [ ] **Key storage.** The private key is a file. An agent on a server should keep it in a key store that signs without giving the key out.
   - [ ] **Tried with a real agent framework.** Checked with our own client only.

@@ -152,6 +152,7 @@ Shipped rules hold destructive SQL (`DROP`, `DELETE`, … → CRITICAL; `INSERT`
 | `GET` | `/api/audit/export?format=csv\|jsonl&since=&until=` | admin | Download the audit log with hashes |
 | `GET` | `/api/audit/verify` | admin | Recompute the audit hash chain |
 | `GET` | `/api/audit/checkpoint` | admin | Signed checkpoint of the audit log (needs `ESCROW_AUDIT_SIGNING_KEY`) |
+| `GET` | `/api/agent-identity` | viewer | Agent signature mode, registered signing keys (no key material) and the latest failed checks |
 | `GET` | `/api/actions/{id}/receipt` | viewer | Signed receipt that a reviewer approved this exact call (needs `ESCROW_AUDIT_SIGNING_KEY`) |
 | `GET` | `/metrics` | viewer | Prometheus metrics |
 | `GET` | `/health` | public | Liveness check |
@@ -240,6 +241,7 @@ What it does and does not do:
 - A private key copied off the agent's machine works until you revoke it. Keep it where the agent's other secrets live, and one key per agent.
 - Clocks must agree to within a minute. Behind a proxy that rewrites `Host`, set `ESCROW_PUBLIC_AUTHORITY`.
 - `warn` records `agent.signature_warning` and lets the call through. Use it to roll out, not to run.
+- The dashboard lists failed checks and registered keys under "Agent Signatures", and updates as they happen.
 - It is our own use of a public standard. An agent has to be given the key and the few lines that sign; no agent framework does this for you yet.
 
 ## Reviewer dashboard

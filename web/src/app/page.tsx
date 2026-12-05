@@ -2,8 +2,9 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import ActionCard from '@/components/ActionCard'
+import AgentIdentityPanel from '@/components/AgentIdentityPanel'
 import HistoryTable from '@/components/HistoryTable'
-import type { EscrowAction } from '@/types'
+import type { AgentIdentity, EscrowAction } from '@/types'
 
 const API = process.env.NEXT_PUBLIC_API_URL ?? ''
 const KEY_STORAGE = 'escrow_api_key'
@@ -38,6 +39,7 @@ export default function Dashboard() {
 
   const [pending, setPending]           = useState<EscrowAction[]>([])
   const [history, setHistory]           = useState<EscrowAction[]>([])
+  const [identity, setIdentity]         = useState<AgentIdentity | null>(null)
   const [focusedIdx, setFocusedIdx]     = useState(0)
   const [rejectingId, setRejectingId]   = useState<string | null>(null)
   const [rejectReason, setRejectReason] = useState('')
@@ -71,10 +73,20 @@ export default function Dashboard() {
     } catch {}
   }, [key, authError])
 
+  const fetchIdentity = useCallback(async () => {
+    if (authError) return
+    try {
+      const r = await fetch(`${API}/api/agent-identity`, { headers: authHeaders(key) })
+      if (!r.ok) return   // an older proxy has no such route: show nothing
+      setIdentity(await r.json())
+    } catch {}
+  }, [key, authError])
+
   useEffect(() => {
     if (authError || key === null) return
     fetchPending()
     fetchHistory()
+    fetchIdentity()
 
     let es: EventSource | null = null
     let fallbackTimer: ReturnType<typeof setInterval> | null = null
@@ -92,6 +104,8 @@ export default function Dashboard() {
             fetchPending()
             fetchHistory()
             setLastRefresh(new Date().toLocaleTimeString())
+          } else if (msg.type === 'agent_signature_failed') {
+            fetchIdentity()
           }
         } catch {}
       }
@@ -100,6 +114,7 @@ export default function Dashboard() {
         if (fallbackTimer) { clearInterval(fallbackTimer); fallbackTimer = null }
         fetchPending()
         fetchHistory()
+        fetchIdentity()
       }
       es.onerror = () => {
         // EventSource reconnects by itself; poll meanwhile so nothing is missed.
@@ -107,6 +122,7 @@ export default function Dashboard() {
           fallbackTimer = setInterval(() => {
             fetchPending()
             fetchHistory()
+            fetchIdentity()
           }, 5000)
         }
       }
@@ -117,7 +133,7 @@ export default function Dashboard() {
       es?.close()
       if (fallbackTimer) clearInterval(fallbackTimer)
     }
-  }, [key, authError, fetchPending, fetchHistory])
+  }, [key, authError, fetchPending, fetchHistory, fetchIdentity])
 
   // Keep focusedIdx in bounds as list shrinks
   useEffect(() => {
@@ -287,7 +303,7 @@ export default function Dashboard() {
             <span><kbd className="px-1.5 py-0.5 bg-gray-800 rounded border border-gray-700 font-mono">↑↓</kbd> navigate</span>
           </span>
           <button
-            onClick={() => { clearKey(); setPending([]); setHistory([]) }}
+            onClick={() => { clearKey(); setPending([]); setHistory([]); setIdentity(null) }}
             className="text-xs text-gray-600 hover:text-gray-400 transition-colors"
             title="Sign out"
           >
@@ -345,6 +361,16 @@ export default function Dashboard() {
           </h2>
           <HistoryTable items={history} />
         </section>
+
+        {/* Agent signatures */}
+        {identity && (
+          <section>
+            <h2 className="text-xs font-semibold text-gray-500 uppercase tracking-widest mb-5">
+              Agent Signatures
+            </h2>
+            <AgentIdentityPanel data={identity} />
+          </section>
+        )}
 
       </main>
     </div>

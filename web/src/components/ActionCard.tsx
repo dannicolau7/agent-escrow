@@ -33,7 +33,7 @@ interface Props {
   isFocused: boolean
   isRejecting: boolean
   rejectReason: string
-  rejectInputRef?: RefObject<HTMLInputElement>
+  rejectInputRef?: RefObject<HTMLInputElement | null>
   onFocus: () => void
   onApprove: () => void
   onRejectStart: () => void
