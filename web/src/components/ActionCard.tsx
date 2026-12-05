@@ -69,7 +69,7 @@ export default function ActionCard({
             </span>
             <span className={`text-xs ${catCls}`}>{action.category}</span>
           </div>
-          <p className="text-xs text-gray-500">{relTime(action.created_at)}</p>
+          <p className="text-xs text-gray-400">{relTime(action.created_at)}</p>
         </div>
         {isFocused && (
           <span className="shrink-0 text-xs text-indigo-400 font-medium">focused</span>
@@ -85,7 +85,7 @@ export default function ActionCard({
 
       {/* Arguments accordion */}
       <details className="group text-xs">
-        <summary className="cursor-pointer select-none text-gray-500 hover:text-gray-300 transition-colors list-none flex items-center gap-1">
+        <summary className="cursor-pointer select-none text-gray-400 hover:text-gray-300 transition-colors list-none flex items-center gap-1">
           <svg className="w-3 h-3 transition-transform group-open:rotate-90" fill="currentColor" viewBox="0 0 20 20">
             <path fillRule="evenodd" clipRule="evenodd"
               d="M7.293 4.293a1 1 0 011.414 0l5 5a1 1 0 010 1.414l-5 5a1 1 0 01-1.414-1.414L11.586 10 7.293 5.707a1 1 0 010-1.414z" />

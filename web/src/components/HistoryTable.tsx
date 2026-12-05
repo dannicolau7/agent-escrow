@@ -19,7 +19,7 @@ function relTime(iso: string | null): string {
 export default function HistoryTable({ items }: { items: EscrowAction[] }) {
   if (items.length === 0) {
     return (
-      <div className="rounded-lg border border-gray-800 p-6 text-center text-gray-600 text-sm">
+      <div className="rounded-lg border border-gray-800 p-6 text-center text-gray-400 text-sm">
         No history yet.
       </div>
     )
@@ -29,7 +29,7 @@ export default function HistoryTable({ items }: { items: EscrowAction[] }) {
     <div className="rounded-lg border border-gray-800 overflow-hidden">
       <table className="w-full text-sm">
         <thead className="bg-gray-900">
-          <tr className="text-gray-500 text-left text-xs uppercase tracking-wide">
+          <tr className="text-gray-400 text-left text-xs uppercase tracking-wide">
             <th className="px-4 py-3 font-medium">Time</th>
             <th className="px-4 py-3 font-medium">Tool</th>
             <th className="px-4 py-3 font-medium">Risk</th>
@@ -44,7 +44,7 @@ export default function HistoryTable({ items }: { items: EscrowAction[] }) {
             const riskCls  = RISK_BADGE[item.risk_level] ?? 'border-gray-700 bg-gray-900 text-gray-300'
             return (
               <tr key={item.id} className="border-t border-gray-800 hover:bg-gray-900/40 transition-colors">
-                <td className="px-4 py-3 text-gray-500 text-xs whitespace-nowrap">
+                <td className="px-4 py-3 text-gray-400 text-xs whitespace-nowrap">
                   {relTime(item.resolved_at)}
                 </td>
                 <td className="px-4 py-3 text-white">{item.tool_name}</td>
@@ -61,10 +61,10 @@ export default function HistoryTable({ items }: { items: EscrowAction[] }) {
                     </span>
                   )}
                   {approved && item.execution_status === 'SUCCEEDED' && (
-                    <span className="ml-2 text-xs font-normal text-gray-500">· ran</span>
+                    <span className="ml-2 text-xs font-normal text-gray-400">· ran</span>
                   )}
                 </td>
-                <td className="px-4 py-3 text-gray-500 text-xs whitespace-nowrap">
+                <td className="px-4 py-3 text-gray-400 text-xs whitespace-nowrap">
                   {item.submitted_by ? (
                     <span className="font-mono">{item.submitted_by}</span>
                   ) : null}
@@ -76,7 +76,7 @@ export default function HistoryTable({ items }: { items: EscrowAction[] }) {
                   ) : null}
                   {!item.submitted_by && !item.resolved_by ? '–' : null}
                 </td>
-                <td className="px-4 py-3 text-gray-500 text-xs max-w-xs truncate">
+                <td className="px-4 py-3 text-gray-400 text-xs max-w-xs truncate">
                   {item.rejection_reason || '–'}
                 </td>
               </tr>

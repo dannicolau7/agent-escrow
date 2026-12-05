@@ -65,7 +65,7 @@ export default function AgentIdentityPanel({ data, onRegister, onRevoke }: Props
 
   if (!manage && data.mode === 'off' && data.keys.length === 0 && data.failures.length === 0) {
     return (
-      <p className="text-gray-600 text-sm">
+      <p className="text-gray-400 text-sm">
         Agent signatures are off. Agents are known by their API key alone.
       </p>
     )
@@ -81,14 +81,14 @@ export default function AgentIdentityPanel({ data, onRegister, onRevoke }: Props
       </p>
 
       <div>
-        <h3 className="text-xs text-gray-500 mb-2">Failed checks</h3>
+        <h3 className="text-xs text-gray-400 mb-2">Failed checks</h3>
         {data.failures.length === 0 ? (
-          <p className="text-gray-600 text-sm">None recorded.</p>
+          <p className="text-gray-400 text-sm">None recorded.</p>
         ) : (
           <div className="rounded-lg border border-gray-800 overflow-x-auto">
             <table className="w-full text-sm">
               <thead className="bg-gray-900">
-                <tr className="text-gray-500 text-left text-xs uppercase tracking-wide">
+                <tr className="text-gray-400 text-left text-xs uppercase tracking-wide">
                   <th className="px-4 py-3 font-medium">Time</th>
                   <th className="px-4 py-3 font-medium">API key of</th>
                   <th className="px-4 py-3 font-medium">Why</th>
@@ -98,12 +98,12 @@ export default function AgentIdentityPanel({ data, onRegister, onRevoke }: Props
               <tbody>
                 {data.failures.map((f) => (
                   <tr key={f.id} className="border-t border-gray-800">
-                    <td className="px-4 py-3 text-gray-500 text-xs whitespace-nowrap">{when(f.at)}</td>
+                    <td className="px-4 py-3 text-gray-400 text-xs whitespace-nowrap">{when(f.at)}</td>
                     <td className="px-4 py-3 font-mono text-xs text-white">{f.agent || '–'}</td>
                     <td className="px-4 py-3 text-gray-300">
                       {f.reason}
                       {f.keyid && (
-                        <span className="block font-mono text-xs text-gray-600">claimed key {f.keyid}</span>
+                        <span className="block font-mono text-xs text-gray-400">claimed key {f.keyid}</span>
                       )}
                     </td>
                     <td className={`px-4 py-3 font-semibold whitespace-nowrap ${f.refused ? 'text-red-400' : 'text-amber-400'}`}>
@@ -118,9 +118,9 @@ export default function AgentIdentityPanel({ data, onRegister, onRevoke }: Props
       </div>
 
       <div>
-        <h3 className="text-xs text-gray-500 mb-2">Registered signing keys</h3>
+        <h3 className="text-xs text-gray-400 mb-2">Registered signing keys</h3>
         {data.keys.length === 0 ? (
-          <p className="text-gray-600 text-sm">
+          <p className="text-gray-400 text-sm">
             No agent has a signing key yet.
             {data.mode === 'required' && ' Every agent request is being refused.'}
           </p>
@@ -128,7 +128,7 @@ export default function AgentIdentityPanel({ data, onRegister, onRevoke }: Props
           <div className="rounded-lg border border-gray-800 overflow-x-auto">
             <table className="w-full text-sm">
               <thead className="bg-gray-900">
-                <tr className="text-gray-500 text-left text-xs uppercase tracking-wide">
+                <tr className="text-gray-400 text-left text-xs uppercase tracking-wide">
                   <th className="px-4 py-3 font-medium">Agent</th>
                   <th className="px-4 py-3 font-medium">Key id</th>
                   <th className="px-4 py-3 font-medium">Registered</th>
@@ -141,10 +141,10 @@ export default function AgentIdentityPanel({ data, onRegister, onRevoke }: Props
                   <tr key={k.keyid} className="border-t border-gray-800">
                     <td className="px-4 py-3 font-mono text-xs text-white">{k.agent}</td>
                     <td className="px-4 py-3 font-mono text-xs text-gray-400">{k.keyid}</td>
-                    <td className="px-4 py-3 text-gray-500 text-xs whitespace-nowrap">{when(k.registered_at)}</td>
+                    <td className="px-4 py-3 text-gray-400 text-xs whitespace-nowrap">{when(k.registered_at)}</td>
                     <td className={`px-4 py-3 text-xs ${k.revoked_at ? 'text-red-400' : 'text-green-400'}`}>
                       {k.revoked_at ? `Revoked ${when(k.revoked_at)}` : 'In use'}
-                      {k.revoked_reason && <span className="block text-gray-500">{k.revoked_reason}</span>}
+                      {k.revoked_reason && <span className="block text-gray-400">{k.revoked_reason}</span>}
                     </td>
                     {manage && (
                       <td className="px-4 py-3 text-right">
@@ -218,7 +218,7 @@ export default function AgentIdentityPanel({ data, onRegister, onRevoke }: Props
           >
             <h4 className="text-sm font-semibold text-white">Register a signing key</h4>
             {agents.length === 0 ? (
-              <p className="text-sm text-gray-500">No agent API key is configured, so there is no agent to register a key for.</p>
+              <p className="text-sm text-gray-400">No agent API key is configured, so there is no agent to register a key for.</p>
             ) : (
               <>
                 <div>

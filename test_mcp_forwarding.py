@@ -32,9 +32,6 @@ from proxy.config import classify_tool_call
 from proxy.main import app
 from proxy.proxy_engine import EXECUTION_WAITERS
 
-pytestmark = pytest.mark.asyncio
-
-
 # ---------------------------------------------------------------------------
 # Shared fixture
 # ---------------------------------------------------------------------------
