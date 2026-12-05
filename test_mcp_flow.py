@@ -19,6 +19,7 @@ import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 
+from conftest import wait_until_held
 from proxy import db
 from proxy.main import app
 from proxy.proxy_engine import EXECUTION_WAITERS, process_mcp_call
@@ -110,7 +111,7 @@ async def test_mutating_call_appears_in_pending(client):
         return await client.post("/mcp", json=_mcp_payload("delete_record", {"id": 42}))
 
     task = asyncio.create_task(_call())
-    await asyncio.sleep(0.05)
+    await wait_until_held()
 
     pending = await _get_pending(client)
     assert len(pending) == 1
@@ -133,7 +134,7 @@ async def test_mcp_approve_flow(client):
         return await client.post("/mcp", json=_mcp_payload("update_record", {"id": 1}))
 
     task = asyncio.create_task(_call())
-    await asyncio.sleep(0.05)
+    await wait_until_held()
 
     pending = await _get_pending(client)
     action_id = pending[0]["id"]
@@ -157,7 +158,7 @@ async def test_mcp_reject_flow(client):
         return await client.post("/mcp", json=_mcp_payload("send_notification", {"to": "user@corp.com"}))
 
     task = asyncio.create_task(_call())
-    await asyncio.sleep(0.05)
+    await wait_until_held()
 
     pending = await _get_pending(client)
     action_id = pending[0]["id"]
@@ -182,7 +183,7 @@ async def test_history_shows_resolved_action(client):
         return await client.post("/mcp", json=_mcp_payload("write_file", {"path": "/tmp/x"}))
 
     task = asyncio.create_task(_call())
-    await asyncio.sleep(0.05)
+    await wait_until_held()
 
     pending = await _get_pending(client)
     action_id = pending[0]["id"]
@@ -206,7 +207,7 @@ async def test_resolve_invalid_decision(client):
         return await client.post("/mcp", json=_mcp_payload("delete_record", {}))
 
     task = asyncio.create_task(_call())
-    await asyncio.sleep(0.05)
+    await wait_until_held()
 
     pending = await _get_pending(client)
     action_id = pending[0]["id"]
@@ -255,7 +256,7 @@ async def test_unlisted_mcp_tool_held_by_default(client):
         return await client.post("/mcp", json=_mcp_payload("some_novel_mcp_tool"))
 
     task = asyncio.create_task(_call())
-    await asyncio.sleep(0.05)
+    await wait_until_held()
 
     pending = await _get_pending(client)
     assert len(pending) == 1
@@ -277,7 +278,7 @@ async def test_pending_empty_after_resolution(client):
 
     task1 = asyncio.create_task(_submit("delete_record"))
     task2 = asyncio.create_task(_submit("send_notification"))
-    await asyncio.sleep(0.05)
+    await wait_until_held(2)
 
     pending = await _get_pending(client)
     assert len(pending) == 2
