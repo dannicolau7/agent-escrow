@@ -240,7 +240,7 @@ export default function Dashboard() {
   }, [pending, focusedIdx, handleApprove])
 
   // -------------------------------------------------------------------------
-  // Auth gate — shown when no key is stored or when a 401/403 occurs
+  // Auth gate: shown when no key is stored or when a 401/403 occurs
   // -------------------------------------------------------------------------
 
   if (key === null || authError) {
@@ -293,7 +293,7 @@ export default function Dashboard() {
   return (
     <div className="min-h-screen">
       {/* Header */}
-      <header className="sticky top-0 z-10 border-b border-gray-800 bg-gray-950/95 backdrop-blur px-6 py-3 flex items-center justify-between">
+      <header className="sticky top-0 z-10 border-b border-gray-800 bg-gray-950/95 backdrop-blur px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
         <div className="flex items-center gap-3">
           <svg className="w-5 h-5 text-indigo-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2}
@@ -308,20 +308,20 @@ export default function Dashboard() {
           )}
         </div>
 
-        <div className="flex items-center gap-5 text-sm text-gray-500">
+        <div className="flex items-center gap-3 sm:gap-5 text-sm text-gray-400 whitespace-nowrap">
           <span className="flex items-center gap-1.5">
             <span className="inline-block w-1.5 h-1.5 rounded-full bg-green-500 animate-pulse" />
             {lastRefresh ? `updated ${lastRefresh}` : 'connecting…'}
           </span>
           {/* Keyboard hint strip */}
-          <span className="hidden sm:flex items-center gap-2 text-xs text-gray-600">
+          <span className="hidden sm:flex items-center gap-2 text-xs text-gray-400">
             <span><kbd className="px-1.5 py-0.5 bg-gray-800 rounded border border-gray-700 font-mono">J</kbd> approve</span>
             <span><kbd className="px-1.5 py-0.5 bg-gray-800 rounded border border-gray-700 font-mono">K</kbd> reject</span>
             <span><kbd className="px-1.5 py-0.5 bg-gray-800 rounded border border-gray-700 font-mono">↑↓</kbd> navigate</span>
           </span>
           <button
             onClick={() => { clearKey(); setPending([]); setHistory([]); setIdentity(null) }}
-            className="text-xs text-gray-600 hover:text-gray-400 transition-colors"
+            className="text-xs text-gray-400 hover:text-gray-400 transition-colors"
             title="Sign out"
           >
             sign out
@@ -344,11 +344,11 @@ export default function Dashboard() {
 
         {/* Pending queue */}
         <section>
-          <h2 className="text-xs font-semibold text-gray-500 uppercase tracking-widest mb-5">
+          <h2 className="text-xs font-semibold text-gray-400 uppercase tracking-widest mb-5">
             Pending Review
           </h2>
           {pending.length === 0 ? (
-            <p className="text-gray-600 text-sm">No pending actions — queue is clear.</p>
+            <p className="text-gray-400 text-sm">Nothing is waiting for review.</p>
           ) : (
             <div className="space-y-4">
               {pending.map((action, idx) => (
@@ -373,7 +373,7 @@ export default function Dashboard() {
 
         {/* Ledger history */}
         <section>
-          <h2 className="text-xs font-semibold text-gray-500 uppercase tracking-widest mb-5">
+          <h2 className="text-xs font-semibold text-gray-400 uppercase tracking-widest mb-5">
             Ledger History
           </h2>
           <HistoryTable items={history} />
@@ -382,7 +382,7 @@ export default function Dashboard() {
         {/* Agent signatures */}
         {identity && (
           <section>
-            <h2 className="text-xs font-semibold text-gray-500 uppercase tracking-widest mb-5">
+            <h2 className="text-xs font-semibold text-gray-400 uppercase tracking-widest mb-5">
               Agent Signatures
             </h2>
             <AgentIdentityPanel
