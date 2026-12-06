@@ -80,7 +80,7 @@ See **[DEPLOY.md](DEPLOY.md)** for Docker Compose, HTTPS, Fly.io and the operati
 | `ESCROW_HEARTBEAT_SECONDS` | Wait mode: interval of progress heartbeats on streamed responses (default 15) |
 | `ESCROW_CORS_ORIGINS` | Comma-separated browser origins allowed to call the API (default: same origin; `localhost:3000` in dev) |
 | `ESCROW_POLICY_PATH` | Path to your own policy file. It **replaces** the shipped `proxy/policies.yaml` completely, so start from a copy of that file. Blank: the shipped file. If the named file is missing, unreadable, not a regular file or has any mistake in it, the proxy refuses to start; it never falls back to the shipped file. The path and SHA-256 of the file in use are written to the audit log at startup (`server.started`) |
-| `ESCROW_AUTO_APPROVE` | `verbs` (default): tools on `always_allow`, or whose name starts with a read verb, run without review. `listed`: only tools on `always_allow` do; everything else is held. Use `listed` in production |
+| `ESCROW_AUTO_APPROVE` | `verbs` (default): tools on `always_allow`, or whose name reads as a plain read, run without review. `listed`: only tools on `always_allow` do; everything else is held. Use `listed` in production, with your own `always_allow` (the shipped list is an example: see "The shipped lists are examples") |
 | `ESCROW_AUDIT_KEY` | Secret for the audit hash chain. Stops someone with database access rebuilding it, but the log can then only be checked by someone who holds the secret |
 | `ESCROW_AGENT_SIGNATURES` | `off` (default), `warn` or `required`: whether each agent must sign every request with its own key. See [Agent signatures](#agent-signatures) |
 | `ESCROW_PUBLIC_AUTHORITY` | The host (and port) agents call, if a proxy in front rewrites the `Host` header. Used when checking agent signatures |
@@ -103,18 +103,52 @@ Send keys as `Authorization: Bearer <key>` or `X-Api-Key: <key>`. `?api_key=` is
 
 Tool names are split into words (`get_user`, `get-user` and `getUser` all become `get user`). Rules in `proxy/policies.yaml` (or the file named by `ESCROW_POLICY_PATH`), highest precedence first:
 
-1. `always_hold` / `always_allow` — exact tool names.
-2. **Read verb first** (`get`, `list`, `search`, `read`, `describe`) and no chaining word (`and`, `then`, `or`, …) → auto-approved, unless a destructive word appears (`get_user_delete` is held). Names that hand over secrets or a shell (`get_secret`, `list_api_keys`, `read_env`) and names with a state-changing word after the verb (`get_config_set`, `read_exec`) are held too. With `ESCROW_AUTO_APPROVE=listed` this step is skipped: only `always_allow` runs without review, because a name is not proof of what a tool does.
-3. Mutation word lists, first match wins:
+1. `always_hold` / `always_allow` — exact tool names. A name made of the same words as an `always_hold` entry (`getNetworkRequest`, `get-network-request`, a trailing space) is held like the entry; `always_allow` stays exact. An `always_hold` entry can carry the label the reviewer sees: `{name: deploy_one_off_dyno, risk_level: HIGH, category: SYSTEM}`. A plain name gets the label the word lists give it.
+2. **Reads by name** → auto-approved. The name must be written in ASCII letters, digits and `_ - . / :` only (a look-alike letter, a zero-width character or a trailing space holds it), have no chaining word (`and`, `then`, `or`, …) and take one of three forms:
+   - **Read verb first**: `get`, `list`, `search`, `read`, `describe`, `find`, `retrieve`, `count`, `show`, `view` (`get_user`, `find_projects`).
+   - **A listed namespace, then a read verb**: `jira_get_issue`, `linear_getIssues`, `API-get-user`, `kv_list`. The namespaces are the `read_namespaces` list: vendor and product prefixes of public servers. Add your own server's prefix; only the first word is compared and one word is skipped. `api` names no product (`generic_namespaces`), so behind it the read verb needs a word after it that names what is read: `API-get-user` passes; `api_get`, `api_get_request`, `api_get_v2` and `api_user_list` are held.
+   - **A listed namespace, and a read verb as the last word** (`get`, `list`, `describe`, `show`, `search`): `storage_account_list`, `sql_db_get`. This form is the strictest: any mutation word after the namespace holds the call (`storage_message_post_list`), and so does a name of more than 6 words.
+
+   `count`, `show` and `view` are nouns as well as verbs (`noun_read_verbs`), so a name led by one of them is checked as strictly as the last form: `view_file` and `count_rows` pass, `view_update`, `count_increment` and `slack_view_push` are held.
+
+   A read verb anywhere else never counts: `azurebackup_governance_soft-delete`, `appconfig_kv_lock_set`, `mark_read` and `widget_account_list` (no listed namespace) are held. In every form a destructive word holds the call (`get_user_delete`, `jira_get_issue_delete`), and so do names that hand over secrets or a shell (`get_secret`, `list_api_keys`, `read_env`, `get_otp`, `read_clipboard`, `retrieve_session`, `list_environment_variables`), names with a state-changing word (`get_config_set`, `read_exec`, `find_replace`, `list_update`, `list_move`) and names with a `state_words` verb (`get_export`, `jira_get_download`, `compute_vm_reboot_get`, `kv_lock_get`). `fetch`, `query`, `execute`, `export` and `download` are not read verbs: they fetch URLs, run SQL or code, or move data out; a read verb straight before `url` is held for the same reason (`read_url`, `api_get_url`), and so is a read taken from an address (`get_content_from_url`, `get_page_by_url`).
+
+   Hold words are also found behind a digit, a version or a change of case (`get_delete2`, `kv_deletev2_get`, `get_DELETEuser`), and the destructive, secret and code-running ones glued to another word (`get_deleteall`, `keyvault_secretvalue_get`, `get_user_deletion`). Any hold word with `all` stuck to it counts as that word (`get_updateall`, `mysql_server_killall_list`); other words glued to a milder hold word are not found (`get_updateuser`, `get_sendmail` pass).
+
+   These lists are deny lists: a verb nobody listed still passes behind a read verb (`get_frobnicate`), and a few words that real reads use as nouns are held only in some positions (`run` straight after the read verb: `search_run` is held, `get_workflow_run` passes; `commit` and `query` only in the last-word form). With `ESCROW_AUTO_APPROVE=listed` this whole step is skipped: only `always_allow` runs without review, because a name is not proof of what a tool does.
+3. Mutation word lists. Every list is checked and the highest risk gives the label:
 
 | Risk | Example words | Category |
 |---|---|---|
-| CRITICAL | delete, drop, destroy, purge, remove, erase, wipe, kill | DATABASE |
-| HIGH | refund, charge, transfer, pay, withdraw, purchase | FINANCIAL |
-| MEDIUM | send, email, notify, publish, post | COMMUNICATION |
+| CRITICAL | delete, drop, destroy, purge, remove, erase, wipe, kill, reset | DESTRUCTIVE |
+| HIGH | rollback, revert, cleanup, unlink, logout, clear, flush | DESTRUCTIVE |
+| HIGH | exec, execute, eval, shell, bash, ssh, psql, kubectl, helm, command, script; `start_process`, `call_aws` | SYSTEM |
+| HIGH | secret, credential, password, token, key (not a keyboard key: `press_key` is MEDIUM), env, session, otp, mfa, presigned, clipboard, dotenv, appsettings; one-word forms such as apikey, accesskey, connectionstring, kubeconfig, sas, cookie; `connection_string`, `environment_variables`, `database_url` as two words | SENSITIVE |
+| HIGH | refund, charge, transfer, pay, withdraw, purchase, payment, invoice, subscription, coupon, price | FINANCIAL |
+| MEDIUM | a read verb straight before url, uri, webpage (`read_url`); `from_url`, `by_url`, `url_content` | NETWORK |
+| MEDIUM | send, email, notify, publish, post, broadcast | COMMUNICATION |
 | MEDIUM | update, write, push, create, deploy, run, merge | GENERIC_WRITE |
 
-4. Anything else is **held** (fail-safe).
+4. Anything else is **held** (fail-safe) as MEDIUM / GENERIC_WRITE.
+
+Tools that run SQL the caller writes (`query`, `run_sql`, `mysql_query`) are MEDIUM by name and raised by the SQL argument rules below, so a `SELECT` does not look like a `DROP`.
+
+The server's own `readOnlyHint` (and every other MCP annotation) is **not used**. It is the server's claim about itself; some servers set it on tools that call a paid model or save a file.
+
+### The shipped lists are examples
+
+`always_allow`, `always_hold` and `read_namespaces` in the shipped `policies.yaml` are **examples, not a policy for your server**. Most of the names (`web_search`, `execute_code`, `run_command`, `merge_pr`) exist on no real server. Before production, read your upstream's `tools/list` and write your own lists.
+
+What the shipped lists pass, measured on 1,492 tools from 48 public MCP server listings (`test_data/real_tool_names.json`):
+
+| Mode | Runs without review |
+|---|---|
+| `listed` | 7 tools, all from two servers: `git_status`, `git_log`, `git_diff`, `git_show`, `git_diff_unstaged`, `git_diff_staged` (mcp-server-git) and `directory_tree` (filesystem). Every other call is held, including every read of Linear, Jira, GitHub, Slack, Stripe or Azure, until you add it to `always_allow` |
+| `verbs` (default) | 538 tools: 71% of the 759 plain reads. 221 plain reads (29%) are still held, and none of the 733 tools that write, delete, send, pay, run code, drive a browser or fetch a URL passes |
+
+`test_real_tool_names.py` holds both numbers: zero tools that are not plain reads may pass in either mode, and the share of reads held may not go up. It went up once, from 212 to 221, when the state words, `update` and `session` began to hold a name in every form: nine plain reads (two Notion block reads, two Linear project-update reads, two link reads and three session reads) were traded for holding names such as `get_export`, `list_update` and `retrieve_session`. Outside that survey the same words hold more reads, for example `list_open_issues`, `get_build` and `get_backup`: put the ones your server has on `always_allow`.
+
+Two things a name cannot tell you are covered by the shipped argument rules (see [Shipped argument rules](#shipped-argument-rules)): a read tool that fetches a URL when asked (`read_file` with `isUrl: true` or a URL as `path` is held), and a read that returns secrets (`read_file` of `.env` or a key file; `kubectl_get` with `resourceType: secrets`, and any kubectl tool with `secret` anywhere in its arguments). What they do not cover: a generic SQL read tool still reads any table (`read_query`), and a read that takes an address in an argument named `url` (`get_sentry_resource`) goes where the address says; the survey file marks those tools with a note. If that matters for your server, use `listed` mode or add a hold rule.
 
 ### Argument rules
 
@@ -141,7 +175,7 @@ argument_rules:
 - The rule that decided is shown in the audit log (`detail.rule`).
 - Regexes run on text the agent controls (up to 100,000 characters per value). Avoid patterns that backtrack badly, such as `[^;]*;?\s*\Z`, two `\s*` in a row, a lookahead that runs to the end of the text (`(?!.*\.pub$)`), or an unbounded `.*` between two words; use bounded repeats like `{0,500}` and possessive ones like `\s*+`. `test_argument_rules.py` and `test_shipped_argument_rules.py` time the shipped rules against hostile input.
 - A call that is too big to read quickly is held by every `"*"` and `"~regex"` hold rule, as one that cannot be checked: more than 5,000 keys and values, argument names of 100,000 characters in all, or 400,000 characters for one condition to read (each spelling of a path counts). Whatever an agent sends, classifying it takes well under a second.
-- A mistake in the file (unknown section, key or operator, a section that appears twice, bad regex, an allow rule without tools, `default_action` other than `hold`, a list written as text or left empty such as `words: delete`, `always_hold:` or `argument_rules:`, an unknown `risk_level`) **stops the proxy from starting**, rather than silently skipping the rule. So does a missing or unreadable file.
+- A mistake in the file (unknown section, key or operator, a section that appears twice, bad regex, an allow rule without tools, `default_action` other than `hold`, a list written as text or left empty such as `words: delete`, `always_hold:` or `argument_rules:`, an unknown `risk_level`, a read verb that is also a mutation word, a name on both `always_hold` and `always_allow`) **stops the proxy from starting**, rather than silently skipping the rule. So does a missing or unreadable file.
 
 #### Shipped argument rules
 
@@ -150,7 +184,9 @@ argument_rules:
 | `secret-file` | A path-, key- or URI-like argument of **any** tool that names a secret: `.env` (also `.env.local`, `prod.env`, `.envrc`), `id_rsa` / `id_ed25519`, anything in `.ssh/` `.aws/` `.azure/` `.gnupg/`, `.kube/config`, `.docker/config.json`, `.git/config`, `.npmrc`, `.netrc`, `.pgpass`, `.git-credentials`, `*.pem`, `*.key`, `*.tfstate`, `/etc/shadow`, `/proc/N/environ` (and `/proc/N/task/N/environ`), `/run/secrets/`, `secrets.yaml` | HIGH / SENSITIVE |
 | `secret-file-in-command` | The same files named in a command, script or code argument (`cat ~/.ssh/id_rsa`) | HIGH / SENSITIVE |
 | `secret-resource` | `kubectl_get(resourceType: "secrets")` and the like | HIGH / SENSITIVE |
+| `kubectl-secrets`, `kubectl-secrets-any-argument` | kubectl tools, more strictly: `resourceType` with `secret` anywhere in it or of an odd type (`null`) on `kubectl_get` / `kubectl_describe`; `secret` anywhere in the arguments of any tool named `kubectl…`, `kube…` or `k8s…` (`kubectl_get(resourceType: "pods", name: "secret/db")`) | HIGH / SENSITIVE |
 | `url-in-path-argument`, `url-flag-on-read` | A URL (`http`, `https`, `ftp`, any other scheme with a host, `\\host\share`; also behind a prefix some readers take off first: `url:http://`, `jar:http://`, `simplecache::https://`, `<http://…>`) in an argument meant for a local path, or `isUrl: true`. Skipped for tools on `always_allow` | MEDIUM / COMMUNICATION |
+| `read-path-is-url`, `read-is-url` | The same two things for the exact arguments `path` and `isUrl`, on every tool, also one on `always_allow`, and failing closed: a URL with a host in `path` (a local `file:///` URL is a path); `isUrl` set to anything that is not plainly false (`null`, a list, `"yes"`) | MEDIUM / NETWORK |
 | `cloud-metadata-address` | `169.254.169.254`, `metadata.google.internal` and other spellings (octal, hex, `169.254.43518`, one number), in an address-, path- or command-like argument | HIGH / SENSITIVE |
 | `sql-destructive` | `DROP`, `DELETE`, `TRUNCATE`, `ALTER`, `PURGE`, … on SQL/query/database/table tools | CRITICAL / DATABASE |
 | `sql-write`, `sql-several-statements`, `sql-statement-in-text`, `sql-function-with-side-effects` | `INSERT`, `UPDATE`, `CREATE`, `PRAGMA`, `ATTACH`, `REINDEX`, `SET ROLE`, `COMMENT ON`, `UNLOAD`, `EXPORT DATA`, `INSTALL`, `LOAD 'lib'`, …; more than one statement; a whole statement inside a string (`EXEC('drop table x')`); functions that run SQL, touch files or reach other machines (`load_extension`, `pg_read_file`, `dblink`) | HIGH / DATABASE |
@@ -326,6 +362,7 @@ agent-escrow/
 ├── web/                  # Next.js dashboard (web/index.html is a no-build fallback)
 ├── grafana/, prometheus.yml
 ├── Dockerfile, docker-compose.yml, .env.example, DEPLOY.md
+├── test_data/            # Tool names from public MCP servers (classifier corpus)
 └── test_*.py
 ```
 

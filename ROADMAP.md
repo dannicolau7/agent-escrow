@@ -20,7 +20,7 @@ _Last updated: 2026-12-06 (argument rules for secrets, URLs, SQL and commands; `
   - SQL rules read the SQL, not the strings in it: `WHERE note = 'please delete'`, `replace(name, …)` and `ORDER BY "update"` are no longer held. `PRAGMA`, `ATTACH`, `REINDEX`, `SET ROLE`, several statements in one call, and everything on `create_table` are HIGH. Checked against a real SQLite: whatever it runs is still seen.
   - `ESCROW_POLICY_PATH` names your own policy file. A missing or broken file, an unknown section or key, a list written as text (`words: delete`), or a section that appears twice refuses to start.
 - [ ] **`resources/read` does not go through argument rules.** `resources/read file:///app/.env` is passed through (audited, not held). Either apply the hold rules to its `uri` and refuse a match, or offer a setting that routes it through escrow.
-- [ ] **Executors are still MEDIUM by name.** `start_process("ls")` and `browser_run_code_unsafe` show the same level as adding a comment; only their dangerous arguments are raised. Needs the name rules (separate branch).
+- [x] **Executors were MEDIUM by name.** `start_process("ls")` and `browser_run_code_unsafe` showed the same level as adding a comment. _(Fixed by the name rules, branch `fix/classifier-real-tool-names`: HIGH / SYSTEM.)_
 - [ ] **A SQL keyword in an unrelated argument of a SQL tool is still held** (`read_query(query: "SELECT 1", note: "drop")`), and a generic SQL read tool can read any table. Operators need a rule for their own table names (commented example in the policy file).
 
 ## Done the week of 2026-11-09
@@ -73,7 +73,8 @@ So far everything is verified only by tests and a fake MCP server. Put the proxy
 
 - [x] **Client timeouts** _(fixed in PR #4: `ESCROW_HOLD_MODE=wait` sends progress heartbeats, `async` answers "held, check back" plus the `escrow_get_result` tool; a live 70 s review passed in both modes. Still to try with Claude Desktop / Claude Code)_.
 - [ ] **stdio servers.** Most popular MCP servers only speak stdio. Confirm an HTTP bridge (`mcp-proxy` / `supergateway`) works smoothly in front of the upstream (the client side is item 4 below).
-- [ ] **Risk levels.** Check that the classifier's choices feel right on real tool names; tune `proxy/policies.yaml`. _(Argument rules done on 2026-12-06 against 48 public servers, see above. Tool-name rules still to do.)_
+- [x] **Risk levels.** _(Measured on 1,492 tool names from 48 public MCP servers, checked in as `test_data/real_tool_names.json`. Plain reads held in the default mode went from 76% to 28%; tools that are not plain reads passing: 0, pinned by `test_real_tool_names.py`. Executors are HIGH / SYSTEM, deletes are DESTRUCTIVE, money tools are FINANCIAL. Argument rules were done on 2026-12-06 against the same 48 servers, see above.)_
+- [ ] **Still held or still rough after that pass:** reads with no read verb (`maps_geocode`, `git_branch`, `browser_snapshot`, `pg_info`), read-only query tools (`kusto_query`, `monitor_metrics_query`), Azure's one-word namespace routers, and reads named with a word the hold lists take for a verb (`API-retrieve-a-block`, `linear_getProjectUpdateById`, `list_sessions`; outside the survey `list_open_issues`, `get_build`). The hold lists are deny lists: an unlisted verb behind a read verb (`get_frobnicate_user`) still passes in `verbs` mode. SQL tools are MEDIUM by name and rely on the SQL argument rules. `browser_drop` (drag and drop) is still labelled CRITICAL. A helper that prints an upstream's `tools/list` with a suggested `always_allow` for a person to confirm would close most of this.
 
 ## Build order: gaps found on 2026-11-08 (work top to bottom, one PR each)
 

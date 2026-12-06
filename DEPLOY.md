@@ -31,7 +31,8 @@ fly launch --no-deploy                     # uses the Dockerfile
 fly volumes create escrow_data --size 1
 fly secrets set ESCROW_KEYS='…' MCP_UPSTREAM_URL='…' MCP_UPSTREAM_TOKEN='…' ESCROW_AUDIT_KEY='…'
 # Recommended: ESCROW_AUTO_APPROVE=listed, with the upstream's read-only tools added to
-# always_allow in your policy file (ESCROW_POLICY_PATH). The default trusts tool names to mean what they say.
+# always_allow in your policy file (ESCROW_POLICY_PATH; the shipped list is an example and passes
+# almost nothing real). The default trusts tool names to mean what they say.
 # Optional signed audit checkpoints and approval receipts: mount an Ed25519 key as a file and
 # set ESCROW_AUDIT_SIGNING_KEY to its path (see "Signed checkpoints" and "Approval receipts"
 # in README.md).
@@ -70,11 +71,15 @@ With Docker Compose, mount the file and set the variable to the path inside the 
 ```
 
 - Your file **replaces** the shipped one completely. Rules you leave out (the secret-file, URL, SQL and shell argument rules, `always_hold`) are not applied. After an upgrade, compare your file with the new shipped file.
-- The file is read at startup. If it is missing, unreadable, not valid YAML, or has a mistake (an unknown section or key, a section that appears twice, a bad regex, an `allow` argument rule without `tools`, `default_action` other than `hold`, a list written as text or left empty such as `words: delete`, `always_hold:` or `argument_rules:`), or is not a regular file, the proxy **refuses to start** and the error names the file and the rule. It never falls back to the shipped file. Check `docker compose logs proxy`.
+- The file is read at startup. If it is missing, unreadable, not valid YAML, or has a mistake (an unknown section or key, a section that appears twice, a bad regex, an `allow` argument rule without `tools`, `default_action` other than `hold`, a list written as text or left empty such as `words: delete`, `always_hold:`, `read_namespaces:` or `argument_rules:`, a read verb that is also a mutation word, a tool on both `always_hold` and `always_allow`), or is not a regular file, the proxy **refuses to start** and the error names the file and the rule. It never falls back to the shipped file. Check `docker compose logs proxy`.
 - A change to the file takes effect at the next restart (which rejects pending actions).
 - The path and SHA-256 of the policy in use are in the `server.started` audit entry, so you can show later which rules were in force.
 
 See README → "Argument rules" for the rule format and what the shipped rules hold.
+
+The shipped `always_allow`, `always_hold` and `read_namespaces` lists are examples. Before production, list your upstream's tools (`tools/list`) and write your own in your policy file: put its read-only tools on `always_allow` (needed for `ESCROW_AUTO_APPROVE=listed`, which otherwise holds nearly every call), its dangerous ones on `always_hold` with the risk level a reviewer should see, and its name prefix in `read_namespaces` if you stay on `verbs`. In `verbs` mode a read whose name has a word from the hold lists (`list_open_issues`, `get_build`, `get_session`) is held until you put it on `always_allow`. README → "The shipped lists are examples" shows what the shipped lists pass on 48 public servers.
+
+Policy files written for earlier versions still load, unless they have one of the mistakes above (a misspelt key, a list left empty). One more thing changed for them: a held tool is now labelled by the highest-risk matching word list instead of the first.
 
 ## Operational limits — read before going to production
 
