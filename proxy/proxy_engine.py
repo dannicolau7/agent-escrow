@@ -5,7 +5,7 @@ import json
 import uuid
 from typing import Any
 
-from . import db, settings
+from . import db, mirrored_headers, settings
 from .config import classify_tool_call
 from .events import broadcast
 from .forwarder import forward_full
@@ -103,6 +103,30 @@ def _held_result(rpc_id: Any, action_id: str, tool_name: str, risk_level: str) -
     }
 
 
+def _extra_inputs(params: dict, forward_headers: dict | None) -> dict:
+    """Everything besides `arguments` that would reach the upstream tool.
+
+    MCP 2026-07-28 sends the rest of a tool's input on a *later* request as
+    `params.inputResponses` and `params.requestState` (multi-round tool
+    requests), and an `x-mcp-header` argument also travels as an `Mcp-Param-*`
+    header.  A reviewer approves one exact call, so all of that is recorded with
+    the action, not only `arguments`.  The header values are not repeated: the
+    inbound check already proved each equals the argument of the same name.
+    """
+    extra: dict[str, Any] = {}
+    for field in ("inputResponses", "requestState"):
+        if field in params:
+            extra[field] = params[field]
+    param_headers = sorted(
+        name
+        for name in mirrored_headers.mirrored_names((forward_headers or {}).items())
+        if name.startswith(mirrored_headers.PARAM_PREFIX)
+    )
+    if param_headers:
+        extra["mirrored_param_headers"] = param_headers
+    return extra
+
+
 def _session_headers(forward_headers: dict | None) -> dict:
     lower = {k.lower(): v for k, v in (forward_headers or {}).items()}
     return {k: lower[k] for k in ("mcp-session-id", "mcp-protocol-version") if k in lower}
@@ -136,14 +160,23 @@ async def process_mcp_call(
     reason = reason or "No justification provided by agent."
 
     classification = classify_tool_call(tool_name, tool_args)
+    extra_inputs = _extra_inputs(params, forward_headers)
+    # Fail closed: the classifier only reads `arguments`.  A call that carries
+    # input it has never seen (`inputResponses` / `requestState`) is held for a
+    # human instead of being auto-approved.  See ROADMAP.md, "Protocol 2026-07-28".
+    if classification["action"] == "AUTO_APPROVE" and (
+        "inputResponses" in extra_inputs or "requestState" in extra_inputs
+    ):
+        classification = {**classification, "action": "HOLD", "rule": "unclassified-extra-inputs"}
     matched_rule = {"rule": classification["rule"]} if "rule" in classification else {}
+    extra_detail = {"extra_inputs": extra_inputs} if extra_inputs else {}
 
     if classification["action"] == "AUTO_APPROVE":
         db.insert_audit_log(
             "action.auto_approved",
             actor=submitted_by,
             ip_address=ip_address,
-            detail={"tool_name": tool_name, "arguments": tool_args, **matched_rule},
+            detail={"tool_name": tool_name, "arguments": tool_args, **extra_detail, **matched_rule},
         )
         return await _execute(None, payload, forward_headers, tool_name, submitted_by, ip_address, outcome)
 
@@ -169,6 +202,7 @@ async def process_mcp_call(
             hold_mode=hold_mode,
             rpc_payload=payload,
             session_id=session.get("mcp-session-id"),
+            extra_inputs=extra_inputs or None,
         )
         db.insert_audit_log(
             "action.created",
@@ -180,6 +214,7 @@ async def process_mcp_call(
                 "risk_level": classification["risk_level"],
                 "category": classification["category"],
                 "hold_mode": hold_mode,
+                **extra_detail,
                 **matched_rule,
             },
         )

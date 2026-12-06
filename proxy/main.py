@@ -12,7 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import agent_identity, db, logs, settings
+from . import agent_identity, db, logs, mirrored_headers, settings
 from .auth import api_key_middleware, require_agent
 from .config import classify_tool_call, load_policy
 from .events import broadcast
@@ -37,6 +37,12 @@ PASSTHROUGH_METHODS = {
     "prompts/get",
     "completion/complete",
 }
+# `server/discover` (MCP 2026-07-28's handshake-less discovery) is deliberately NOT
+# here.  A modern client sends it, is refused, and falls back to the 2025
+# `initialize` handshake, which this proxy supports end to end.  That fallback is
+# safe and the only tested path: allowing `server/discover` would tell clients to
+# use a protocol era whose sessions, hold modes and MRTR retries are unresolved
+# (see ROADMAP.md, "Protocol 2026-07-28").  Don't add it without that work.
 # Notifications a client may send, per the MCP spec. A bare "notifications/" prefix is not
 # enough: an upstream could act on an invented method that happens to start with it.
 PASSTHROUGH_NOTIFICATIONS = {
@@ -120,6 +126,44 @@ def _rpc_error(rpc_id, code: int, message: str) -> dict:
     return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": code, "message": message}}
 
 
+def _check_mirrored_headers(request: Request, payload: dict, rpc_id, actor: str | None) -> JSONResponse | None:
+    """Refuse a request whose mirrored MCP headers disagree with its body.
+
+    MCP 2026-07-28 makes a client copy `method`, the tool/resource name and
+    annotated arguments into headers.  A disagreement means one component in the
+    chain (a load balancer, a WAF) can be routing on something the upstream will
+    not execute, so the specification requires 400 + JSON-RPC -32020.  Requests
+    with no mirrored header — every 2025-era client — are untouched.
+
+    Returns the refusal to send, or None to go on.  Nothing an agent sends raises.
+    """
+    try:
+        mirrored_headers.validate(request.headers.items(), payload)
+        return None
+    except mirrored_headers.HeaderMismatch as problem:
+        reason, header = str(problem), problem.header
+    except Exception:
+        log.exception("mcp.header_check_failed")
+        reason, header = "Header mismatch: the mirrored headers could not be checked", "unknown"
+    client_ip = request.client.host if request.client else None
+    db.insert_audit_log(
+        "rpc.header_mismatch",
+        actor=actor,
+        ip_address=client_ip,
+        detail={"header": header, "reason": reason, "method": payload.get("method")},
+    )
+    # The header name and the method only: a mirrored value is a tool argument.
+    log.warning("rpc.header_mismatch", extra={"actor": actor, "header": header, "method": payload.get("method")})
+    return JSONResponse(
+        status_code=400,
+        content={
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "error": {"code": mirrored_headers.HEADER_MISMATCH, "message": reason},
+        },
+    )
+
+
 def _check_agent_signature(request: Request, raw: bytes) -> JSONResponse | None:
     """Check the request's signature. Returns the refusal to send, or None to go on.
 
@@ -175,6 +219,12 @@ async def handle_mcp(request: Request):
 
     submitter = getattr(request.state, "key_label", None)
     client_ip = request.client.host if request.client else None
+
+    # After the signature check (which must see the raw body first, invariant 11)
+    # and the parse, before anything acts on the call.
+    refusal = _check_mirrored_headers(request, payload, rpc_id, submitter)
+    if refusal is not None:
+        return refusal
 
     if method != "tools/call":
         if not (method in PASSTHROUGH_METHODS or method in PASSTHROUGH_NOTIFICATIONS):

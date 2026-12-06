@@ -6,6 +6,8 @@
   through in both directions so sessions created by `initialize` keep working.
 - Never forwards the caller's own credentials (their escrow key).  Upstream
   auth comes from MCP_UPSTREAM_TOKEN instead.
+- MCP 2026-07-28's mirrored headers (`Mcp-Method`, `Mcp-Name`, `Mcp-Param-*`)
+  are minted from the body being sent, never copied from the agent's request.
 - Without MCP_UPSTREAM_URL it returns a mock result, but only in dev mode.
 - An upstream HTTP error keeps the upstream's JSON-RPC error (code and message
   only).  Any other error body is dropped: upstream text is untrusted.
@@ -23,12 +25,15 @@ from typing import Any
 
 import httpx
 
-from . import settings
+from . import mirrored_headers, settings
 
 # Injected by tests to avoid real network I/O.
 _test_transport: Any = None
 
-# Request headers copied from the agent to the upstream (lower-case).
+# Request headers copied from the agent to the upstream (lower-case).  MCP
+# 2026-07-28's mirrored headers (`mcp-method`, `mcp-name`, `mcp-param-*`) are
+# deliberately absent: they are minted from the body being sent instead
+# (`mirrored_headers.for_upstream`), never copied from the agent's request.
 _PASSTHROUGH_REQUEST_HEADERS = ("mcp-session-id", "mcp-protocol-version", "last-event-id")
 # Response headers copied from the upstream back to the agent.
 _PASSTHROUGH_RESPONSE_HEADERS = ("mcp-session-id",)
@@ -167,6 +172,9 @@ async def forward_full(payload: dict, headers: dict | None = None) -> ForwardRes
     for key in _PASSTHROUGH_REQUEST_HEADERS:
         if key in lower:
             out_headers[key] = lower[key]
+    # Mirrored headers that match the body we are about to send, so the upstream
+    # cannot see a header/body disagreement of our making.
+    out_headers.update(mirrored_headers.for_upstream(payload, lower.items()))
     token = os.environ.get("MCP_UPSTREAM_TOKEN")
     if token:
         out_headers["authorization"] = f"Bearer {token}"

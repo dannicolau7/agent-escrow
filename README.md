@@ -178,6 +178,21 @@ Use `async` when your client's request timeout is shorter than your reviewers' t
 - **Other upstream HTTP errors** come back as a JSON-RPC error in an HTTP 200 answer. If the upstream sent a JSON-RPC error, its `code` and `message` are kept (the message is cut to 500 characters); otherwise the error is `-32002 Upstream HTTP error: <status>`. Upstream error bodies that are not JSON-RPC errors are never passed on.
 - **Ending a session.** `DELETE /mcp` with `Mcp-Session-Id` is forwarded so a stateful upstream can free the session. Only the session headers and `MCP_UPSTREAM_TOKEN` go upstream. The answer is the upstream's status with no body: 2xx, 404 (no such session) or 405 (the upstream does not let clients end sessions); anything else is 502, and a timeout is 504. With `ESCROW_AGENT_SIGNATURES=required` the DELETE must be signed like any other request; the signer forwards only POST today, so through it sessions end by the upstream's own timeout.
 
+## Mirrored headers (MCP 2026-07-28)
+
+From MCP revision `2026-07-28` a client copies parts of the JSON-RPC body into HTTP headers on every POST: `Mcp-Method` (the `method`), `Mcp-Name` (`params.name`, or `params.uri` for `resources/read`) and `Mcp-Param-{Name}` for a tool argument the server annotated `x-mcp-header`. The specification requires a server that reads the body to refuse a request whose headers disagree with it, because a load balancer, WAF or router may route on the header while the server runs the body.
+
+The proxy always classifies risk from the **body**, so a header cannot fool it — but it can fool whatever sits in front of or behind it, so a disagreement is treated as a bypass attempt:
+
+- A mirrored header that does not match the body (after decoding the `=?base64?…?=` sentinel) is refused with HTTP **400** and JSON-RPC error **`-32020`** naming the header, and audited as `rpc.header_mismatch`. Nothing is held and nothing runs.
+- A header value that is too long, holds a control character, carries a malformed or non-UTF-8 sentinel, mirrors an argument the body does not contain or one of a type that cannot be mirrored (an object, an array, a float), or is sent twice with two different values, is refused the same way. Integers are compared numerically (`42.0` matches `42`); header *names* are case-insensitive, method names as *values* are not.
+- **Fail closed on the version.** If a mirrored header is present but `MCP-Protocol-Version` is absent or names a revision older than `2026-07-28`, the request is refused rather than trusted or ignored, as the specification tells intermediaries to do. Revisions are dates, so they are compared as `YYYY-MM-DD`; a value that is not that shape is refused.
+- Requests with **no** mirrored header — every 2025-era client today — are unaffected.
+- Upstream, the mirrored headers are **minted from the body the proxy is sending**, never copied from the agent's request. Unrecognised `Mcp-Param-*` headers are forwarded, as the specification requires of intermediaries, but only with the value the body carries.
+- A call that brings input the classifier has not seen (`params.inputResponses` or `params.requestState`, from the new multi-round tool requests) is never auto-approved, and everything that would reach the tool besides `arguments` is stored with the action (`extra_inputs`) and in the `action.created` audit entry, so an approval is an approval of what will actually run.
+
+Full 2026-07-28 support is **not** enabled: `server/discover` is still refused, so a modern client falls back to the 2025 `initialize` handshake, which works. See `ROADMAP.md` for the open questions that gates.
+
 ## Audit log
 
 Every hold, decision, timeout, auto-approved call, forwarded read, refused method, ended session and execution outcome is written to `audit_log`. Rows are hash-chained (HMAC-SHA256 with `ESCROW_AUDIT_KEY`), so editing or deleting a row is detected by `/api/audit/verify`. Without `ESCROW_AUDIT_KEY` the chain still detects edits, but someone with database access could rebuild it.
@@ -293,6 +308,7 @@ agent-escrow/
 │   ├── auth.py           # API keys and roles
 │   ├── agent_identity.py # Agent signing keys and signature checks
 │   ├── signer.py         # Local signer that runs beside an agent
+│   ├── mirrored_headers.py # MCP 2026-07-28 header/body validation
 │   ├── config.py         # Risk classifier
 │   ├── arg_rules.py      # Argument rules (hold/allow on arguments)
 │   ├── policies.yaml     # Classification rules
