@@ -1,6 +1,6 @@
 # AgentEscrow — Roadmap & Tracking
 
-_Last updated: 2026-12-05 (the signer is also one program with nothing to install)_
+_Last updated: 2026-12-05 (tried with the official MCP client and LangChain's adapters)_
 
 ## Now
 
@@ -44,7 +44,9 @@ _Last updated: 2026-12-05 (the signer is also one program with nothing to instal
   - [x] **A signer with nothing to install.** `signer/` is the same signer as one Go program (standard library only). CI builds it for Linux, macOS and Windows and runs it against a real proxy that requires signatures; publishing a release attaches the files and their checksums.
   - [ ] **The signer program is not signed or notarized.** macOS and Windows will warn on first run until it is. No release has been published yet, so until the first one it has to be built from source.
   - [ ] **Key storage.** The private key is a file. An agent on a server should keep it in a key store that signs without giving the key out.
-  - [ ] **Tried with a real agent framework.** Checked with our own client only.
+  - [x] **Tried with real MCP clients** (2026-12-06), unchanged and holding no key, pointed at the signer program in front of a proxy that requires signatures: the official MCP Python SDK (1.30 and 2.3) and LangChain's MCP adapters (0.3.2). Session handshake, tool list, a read, a risky call held and approved, a risky call rejected: all behaved. The same client sent straight to the proxy with only an API key was refused. The SDK 2 run is now an end-to-end test. No language model was involved: these are the client libraries an agent uses, driven by a script.
+  - [ ] **A rejection reaches the client as a protocol error.** The SDK and LangChain raise an exception, which can end an agent's run instead of letting the model read "rejected: reason" and carry on. Decide whether a rejection should instead come back as a tool result marked as an error.
+  - [ ] **Not yet tried with a model-driven agent** (Claude Code, Claude Desktop) or against a real MCP server.
 
 ## Done the week of 2026-11-16
 

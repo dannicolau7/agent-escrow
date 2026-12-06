@@ -15,7 +15,10 @@ import threading
 from pathlib import Path
 
 import httpx
+import httpx2
 import pytest
+from mcp import ClientSession, MCPError
+from mcp.client.streamable_http import streamable_http_client
 
 from proxy import checkpoint
 from test_e2e import ROOT, Stack, _free_port, _wait_http
@@ -183,3 +186,69 @@ def test_a_signer_that_is_not_set_up_exits_with_the_reason(binary, tmp_path, cha
     done = subprocess.run([str(binary)], env=env, capture_output=True, text=True, timeout=20)
     assert done.returncode == 1
     assert why in done.stderr and "k-agent-secret" not in done.stderr
+
+
+# --- A real MCP client -------------------------------------------------------------------
+# The official MCP SDK client, unchanged and with no key of its own, pointed at the signer.
+# This is what an agent framework does: a session handshake, a tool list, then tool calls.
+
+
+def _decide_next(stack: Stack, decision: str, reason: str | None = None) -> threading.Thread:
+    def run():
+        held = stack.wait_pending()
+        stack.api(
+            "POST",
+            "/api/resolve",
+            "k-approver",
+            json={"action_id": held[0]["id"], "decision": decision, "rejection_reason": reason},
+        )
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    return t
+
+
+def _causes(exc: BaseException) -> list[BaseException]:
+    inner = [c for sub in getattr(exc, "exceptions", []) for c in _causes(sub)]
+    return inner or [exc]
+
+
+async def test_the_official_mcp_client_works_through_the_signer(signed):
+    async with streamable_http_client(f"{signed.url}/mcp") as streams:
+        async with ClientSession(streams[0], streams[1]) as session:
+            hello = await session.initialize()
+            assert hello.server_info.name == "fake-upstream"
+            tools = {t.name for t in (await session.list_tools()).tools}
+            assert {"get_user", "delete_user"} <= tools
+
+            safe = await session.call_tool("get_user", {"id": 1})
+            assert "fake upstream ran get_user" in safe.content[0].text
+
+            reviewer = _decide_next(signed.stack, "APPROVED")
+            risky = await session.call_tool("delete_user", {"id": 7})
+            reviewer.join(10)
+            assert "fake upstream ran delete_user" in risky.content[0].text
+
+            reviewer = _decide_next(signed.stack, "REJECTED", "not today")
+            with pytest.raises(MCPError, match="not today"):
+                await session.call_tool("transfer_funds", {"amount": 5})
+            reviewer.join(10)
+            await session.send_ping()
+
+    history = signed.stack.api("GET", "/api/history?limit=10", "k-viewer").json()
+    assert {(a["tool_name"], a["status"]) for a in history} >= {
+        ("delete_user", "APPROVED"),
+        ("transfer_funds", "REJECTED"),
+    }
+    assert signed.stack.api("GET", "/api/agent-identity", "k-viewer").json()["failures"] == []
+
+
+async def test_the_official_mcp_client_without_the_signer_is_refused(signed):
+    with pytest.raises(BaseException) as caught:
+        async with httpx2.AsyncClient(headers={"Authorization": "Bearer k-agent"}) as own_key:
+            async with streamable_http_client(f"{signed.stack.url}/mcp", http_client=own_key) as streams:
+                async with ClientSession(streams[0], streams[1]) as session:
+                    await session.initialize()
+    assert any(isinstance(c, MCPError) for c in _causes(caught.value)), _causes(caught.value)
+    failures = signed.stack.api("GET", "/api/agent-identity", "k-viewer").json()["failures"]
+    assert failures and failures[0]["refused"] and "not signed" in failures[0]["reason"]
