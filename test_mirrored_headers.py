@@ -489,6 +489,57 @@ def test_minted_non_ascii_name_is_encoded():
     assert out["mcp-name"] == _encoded("obtener_año")
 
 
+def test_param_header_matching_is_linear_not_quadratic():
+    """Matching N mirrored param headers against an M-argument body must be O(N + M).
+
+    A per-header scan of the whole body (O(N * M)) lets one agent request stall the
+    single async worker for seconds; the proxy is single-instance, so that is an
+    outage.  This guards both the inbound check and the upstream mint.  The body is
+    well under the ~4 MiB a real client would send, and the headers well within a
+    tool's argument count, yet a quadratic implementation takes seconds here.
+    """
+    import time
+
+    n = 1500
+    args = {f"a{i}": "v" for i in range(n)}
+    headers = [("mcp-protocol-version", VERSION), ("mcp-method", "tools/call"), ("mcp-name", "t")]
+    headers += [(f"mcp-param-a{i}", "v") for i in range(n)]
+    payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "t", "arguments": args}}
+
+    start = time.perf_counter()
+    mirrored_headers.validate(headers, payload)
+    mirrored_headers.for_upstream(payload, headers)
+    elapsed = time.perf_counter() - start
+    # Linear is milliseconds; the old quadratic is ~hundreds of ms at n=1500 and
+    # grows with n*n.  One second is a wide margin that still fails a scan.
+    assert elapsed < 1.0, f"param-header matching took {elapsed:.2f}s for n={n}; likely quadratic"
+
+
+def test_param_header_ambiguous_or_absent_argument_still_fails_closed():
+    """The linear index must keep the fail-closed semantics of the per-header scan."""
+    base = {"mcp-protocol-version": VERSION, "mcp-method": "tools/call", "mcp-name": "t"}
+    # Two body arguments differing only in case: the header is ambiguous.
+    ambiguous = {**base, "mcp-param-x": "1"}
+    payload = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "t", "arguments": {"X": "1", "x": "1"}},
+    }
+    with pytest.raises(mirrored_headers.HeaderMismatch):
+        mirrored_headers.validate(list(ambiguous.items()), payload)
+    # A param header whose argument the body does not carry is refused.
+    absent = {**base, "mcp-param-missing": "1"}
+    with pytest.raises(mirrored_headers.HeaderMismatch):
+        mirrored_headers.validate(list(absent.items()), _call("t", {"present": "1"}))
+    # And an ambiguous argument is dropped (not forwarded) when minting upstream.
+    out = mirrored_headers.for_upstream(
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "t", "arguments": {"X": "1", "x": "1"}}},
+        [("mcp-param-x", "1")],
+    )
+    assert "mcp-param-x" not in out
+
+
 # --- 9. The approved subject is everything that will run -----------------------------------
 
 

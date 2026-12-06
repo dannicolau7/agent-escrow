@@ -170,20 +170,37 @@ def _single(headers: Iterable[tuple[str, str]]) -> dict[str, str]:
     return seen
 
 
-def _argument(arguments: dict[str, Any], suffix: str, header: str) -> Any:
+def _fold_arguments(arguments: dict[str, Any]) -> dict[str, str | None]:
+    """Case-fold the argument names once: lower-case name -> the one real key, or
+    None when two keys collide case-insensitively (ambiguous, fails closed).
+
+    Built in a single pass so matching N `Mcp-Param-*` headers against an
+    M-argument body is O(N + M), not O(N * M): a body can carry attacker-chosen
+    arguments and a request attacker-chosen headers, and the proxy is a single
+    async worker, so a per-header scan of the whole body is a denial-of-service
+    lever (one request stalls every other).
+    """
+    folded: dict[str, str | None] = {}
+    for key in arguments:
+        lower = key.lower()
+        folded[lower] = None if lower in folded else key
+    return folded
+
+
+def _argument(arguments: dict[str, Any], folded: dict[str, str | None], suffix: str, header: str) -> Any:
     """The argument an `Mcp-Param-{Name}` header names.
 
     Header names are case-insensitive and `x-mcp-header` names are unique
     case-insensitively within an `inputSchema`, so the match is case-insensitive —
     but if the body happens to hold two arguments that differ only in case the
-    header is ambiguous, which fails closed.
+    header is ambiguous, which fails closed.  `folded` is `_fold_arguments(arguments)`.
     """
-    matches = [key for key in arguments if key.lower() == suffix]
-    if not matches:
+    if suffix not in folded:
         raise HeaderMismatch(f"Header mismatch: {header} header mirrors an argument the body does not contain", header)
-    if len(matches) > 1:
+    key = folded[suffix]
+    if key is None:
         raise HeaderMismatch(f"Header mismatch: {header} header matches more than one argument", header)
-    return arguments[matches[0]]
+    return arguments[key]
 
 
 def _check_version(headers: Iterable[tuple[str, str]]) -> None:
@@ -248,9 +265,10 @@ def validate(headers: Iterable[tuple[str, str]], payload: dict[str, Any]) -> Non
             f"Header mismatch: {sorted(param_headers)[0]} header was sent with no tool arguments",
             sorted(param_headers)[0],
         )
+    folded = _fold_arguments(arguments)
     for header in sorted(param_headers):
         got = _decode(param_headers[header], header)
-        _check_value(header, got, _argument(arguments, header[len(PARAM_PREFIX) :], header))
+        _check_value(header, got, _argument(arguments, folded, header[len(PARAM_PREFIX) :], header))
 
 
 def for_upstream(payload: dict[str, Any], inbound: Iterable[tuple[str, str]]) -> dict[str, str]:
@@ -284,14 +302,15 @@ def for_upstream(payload: dict[str, Any], inbound: Iterable[tuple[str, str]]) ->
         out[NAME_HEADER] = _encode(params[field])
     arguments = params.get("arguments") if isinstance(params, dict) else None
     if isinstance(arguments, dict):
+        folded = _fold_arguments(arguments)  # one pass, so forwarding stays O(headers + arguments)
         for header in present:
             if not header.startswith(PARAM_PREFIX):
                 continue
             suffix = header[len(PARAM_PREFIX) :]
-            matches = [key for key in arguments if key.lower() == suffix]
-            if len(matches) != 1:
-                continue  # the body does not carry it: forwarding it would be a mismatch upstream
-            value = arguments[matches[0]]
+            key = folded.get(suffix)
+            if key is None:
+                continue  # the body does not carry it (or it is ambiguous): forwarding it would mismatch upstream
+            value = arguments[key]
             if isinstance(value, bool):
                 out[header] = "true" if value else "false"
             elif isinstance(value, int):
