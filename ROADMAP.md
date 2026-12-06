@@ -59,6 +59,7 @@ _Last updated: 2026-12-05 (a rejection can come back as a tool result)_
 So far everything is verified only by tests and a fake MCP server. Put the proxy between a real client (Claude Code / Claude Desktop) and a real MCP server (e.g. GitHub, a database) and run an actual task.
 
 - [x] **Client timeouts** _(fixed in PR #4: `ESCROW_HOLD_MODE=wait` sends progress heartbeats, `async` answers "held, check back" plus the `escrow_get_result` tool; a live 70 s review passed in both modes. Still to try with Claude Desktop / Claude Code)_.
+  - [x] **Async "held" answer and strict output schemas.** _Found with the official MCP SDK client against real servers: for a tool whose `outputSchema` has required fields the client rejected the "held" answer, so the agent never got its `action_id`. Fixed: `async` mode removes `outputSchema` from `tools/list`, and escrow's fields now live in `_meta["agentescrow/action"]` instead of being merged into the tool's `structuredContent`._
 - [ ] **stdio servers.** Most popular MCP servers only speak stdio. Confirm an HTTP bridge (`mcp-proxy` / `supergateway`) works smoothly in front of the upstream (the client side is item 4 below).
 - [ ] **Risk levels.** Check that the classifier's choices feel right on real tool names; tune `proxy/policies.yaml`.
 
