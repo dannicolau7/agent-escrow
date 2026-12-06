@@ -126,6 +126,47 @@ def _rpc_error(rpc_id, code: int, message: str) -> dict:
     return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": code, "message": message}}
 
 
+async def _read_body(request: Request) -> bytes | None:
+    """The raw request body, or None when it is over ESCROW_MAX_BODY_BYTES.
+
+    Read in chunks and abandoned as soon as the limit is passed, so an oversized
+    body is never parsed, classified, held, stored or audited — and never held in
+    memory whole either.  `Content-Length`, when the client declares one, settles
+    it before a byte is read.  A body within the limit is returned exactly as it
+    arrived, so the signature check still sees the raw bytes (invariant 11).
+    """
+    limit = settings.max_body_bytes()
+    declared = request.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > limit:
+        return None
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > limit:
+            return None
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _refuse_too_large(request: Request) -> JSONResponse:
+    """HTTP 413 for a body over the limit, audited, with no body content in it."""
+    actor = getattr(request.state, "key_label", None)
+    limit = settings.max_body_bytes()
+    declared = request.headers.get("content-length", "")
+    db.insert_audit_log(
+        "rpc.too_large",
+        actor=actor,
+        ip_address=request.client.host if request.client else None,
+        detail={"limit_bytes": limit, "content_length": declared or None, "http_method": request.method},
+    )
+    log.warning("rpc.too_large", extra={"actor": actor, "limit_bytes": limit, "content_length": declared or None})
+    return JSONResponse(
+        status_code=413,
+        content=_rpc_error(None, -32600, f"Request body too large: the limit is {limit} bytes."),
+    )
+
+
 def _check_mirrored_headers(request: Request, payload: dict, rpc_id, actor: str | None) -> JSONResponse | None:
     """Refuse a request whose mirrored MCP headers disagree with its body.
 
@@ -200,7 +241,9 @@ def _check_agent_signature(request: Request, raw: bytes) -> JSONResponse | None:
 
 @app.post("/mcp", dependencies=[Depends(require_agent)])
 async def handle_mcp(request: Request):
-    raw = await request.body()
+    raw = await _read_body(request)
+    if raw is None:
+        return _refuse_too_large(request)
     refusal = _check_agent_signature(request, raw)
     if refusal is not None:
         return refusal
@@ -304,7 +347,9 @@ async def end_mcp_session(request: Request):
     MCP_UPSTREAM_TOKEN go upstream; nothing from the upstream's answer comes
     back except its status.
     """
-    raw = await request.body()
+    raw = await _read_body(request)
+    if raw is None:
+        return _refuse_too_large(request)
     refusal = _check_agent_signature(request, raw)
     if refusal is not None:
         return refusal

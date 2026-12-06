@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import uuid
 from typing import Any
@@ -103,6 +104,46 @@ def _held_result(rpc_id: Any, action_id: str, tool_name: str, risk_level: str) -
     }
 
 
+# `inputResponses` and `requestState` are chosen by the agent and bounded only by
+# the request body limit (`settings.max_body_bytes`), so storing them verbatim lets
+# one call write megabytes into the action row *and* into the hash-chained audit
+# log, which is never deleted.  Over this many bytes of canonical JSON only a
+# bounded summary is kept.  4 KiB is far more than a real multi-round answer
+# ("yes", a chosen option, a short opaque token) and small enough that a flood of
+# them cannot grow the audit log out of proportion.
+_MAX_STORED_EXTRA_BYTES = 4096
+# Ceilings on the summary itself: the keys of a large object are agent-chosen too.
+_MAX_SUMMARY_KEYS = 50
+_MAX_SUMMARY_KEY_CHARS = 64
+
+
+def _bounded(value: Any) -> Any:
+    """`value` itself when it is small, otherwise a fixed-size description of it.
+
+    The digest is taken over the canonical JSON encoding (keys sorted, no
+    whitespace) of the value that will be forwarded, so an approval of the
+    summary is an approval of exactly one input: the same value always gives the
+    same digest, and no other value gives that digest.  Only what is *recorded*
+    is shortened — the full value still reaches the upstream unchanged, from the
+    payload being forwarded.
+    """
+    raw = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+    if len(raw) <= _MAX_STORED_EXTRA_BYTES:
+        return value
+    summary: dict[str, Any] = {
+        "elided": True,
+        "type": type(value).__name__,
+        "bytes": len(raw),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+    }
+    if isinstance(value, dict):
+        summary["keys"] = [str(key)[:_MAX_SUMMARY_KEY_CHARS] for key in sorted(map(str, value))[:_MAX_SUMMARY_KEYS]]
+        summary["key_count"] = len(value)
+    elif isinstance(value, list):
+        summary["items"] = len(value)
+    return summary
+
+
 def _extra_inputs(params: dict, forward_headers: dict | None) -> dict:
     """Everything besides `arguments` that would reach the upstream tool.
 
@@ -118,11 +159,15 @@ def _extra_inputs(params: dict, forward_headers: dict | None) -> dict:
     every argument is `arguments` itself, which is already stored; the names say
     that the call came from a 2026-era client and which annotated arguments it
     carried.
+
+    A large `inputResponses` or `requestState` is recorded as a bounded summary
+    (see `_bounded`); the call is still held, and the full value still goes
+    upstream if a human approves it.
     """
     extra: dict[str, Any] = {}
     for field in ("inputResponses", "requestState"):
         if field in params:
-            extra[field] = params[field]
+            extra[field] = _bounded(params[field])
     param_headers = sorted(
         name
         for name in mirrored_headers.mirrored_names((forward_headers or {}).items())
