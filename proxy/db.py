@@ -213,7 +213,8 @@ def update_action_status(
 def record_execution(action_id: str, status: str, result: Any) -> None:
     """Store what happened when an approved action was sent upstream.
 
-    status is SUCCEEDED or FAILED.  The upstream response is stored as JSON,
+    status is SUCCEEDED, FAILED or UNKNOWN (sent, but no answer in time, so
+    it may have run).  The upstream response is stored as JSON,
     truncated to keep the table small.
     """
     text = json.dumps(result, default=str)

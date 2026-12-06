@@ -26,28 +26,42 @@ async def _execute(
     tool_name: str,
     actor: str | None,
     ip_address: str | None,
+    outcome: dict | None = None,
 ) -> dict:
-    """Send the call upstream and record what actually happened."""
+    """Send the call upstream and record what actually happened.
+
+    The result is SUCCEEDED, FAILED or UNKNOWN.  UNKNOWN means the call was
+    sent and the upstream did not answer in time: it may have run.
+
+    `outcome`, when given, is filled with the HTTP status to answer with.
+    """
     result = await forward_full(payload, forward_headers)
     body = result.body if result.body is not None else {"jsonrpc": "2.0", "id": payload.get("id"), "result": {}}
     # A tool can also report failure inside a successful JSON-RPC result.
     tool_failed = isinstance(body.get("result"), dict) and body["result"].get("isError") is True
     succeeded = result.ok and not tool_failed
-    status = "SUCCEEDED" if succeeded else "FAILED"
+    if succeeded:
+        status, event = "SUCCEEDED", "action.executed"
+    elif result.outcome_unknown:
+        status, event = "UNKNOWN", "action.execution_unknown"
+        if action_id and isinstance(body.get("error"), dict):
+            # Lets a client tell this apart from a failure without reading the message.
+            body["error"]["data"] = {"escrow_execution": "UNKNOWN", "action_id": action_id}
+    else:
+        status, event = "FAILED", "action.execution_failed"
+    if outcome is not None:
+        outcome["http_status"] = result.status_code
 
     if action_id:
         db.record_execution(action_id, status, body)
     db.insert_audit_log(
-        "action.executed" if succeeded else "action.execution_failed",
+        event,
         action_id=action_id,
         actor=actor,
         ip_address=ip_address,
         detail={"tool_name": tool_name, "error": body.get("error")} if not succeeded else {"tool_name": tool_name},
     )
-    log.info(
-        "action.executed" if succeeded else "action.execution_failed",
-        extra={"action_id": action_id, "tool_name": tool_name},
-    )
+    log.info(event, extra={"action_id": action_id, "tool_name": tool_name})
     return body
 
 
@@ -58,7 +72,8 @@ RESULT_TOOL_DEFINITION = {
     "description": (
         "Get the outcome of a tool call that AgentEscrow held for human review. "
         "Call it with the action_id from the 'held for review' message. "
-        "status is PENDING (ask again in ~10 seconds), REJECTED, or APPROVED with the tool's real result."
+        "status is PENDING (ask again in ~10 seconds), REJECTED, or APPROVED with the tool's real result. "
+        "APPROVED with execution UNKNOWN means the call was sent and may have run: do not retry it blindly."
     ),
     "inputSchema": {
         "type": "object",
@@ -100,7 +115,14 @@ async def process_mcp_call(
     submitted_by: str | None = None,
     ip_address: str | None = None,
     hold_mode: str | None = None,
+    outcome: dict | None = None,
 ) -> dict:
+    """Classify a tools/call, hold it if needed, and run it once approved.
+
+    `outcome`, when given, gets `http_status`: the HTTP status to answer the
+    client with if the call was sent upstream (404 when the upstream says the
+    session is gone).
+    """
     db.ensure_db()
     if timeout is None:
         timeout = settings.hold_timeout()
@@ -123,7 +145,7 @@ async def process_mcp_call(
             ip_address=ip_address,
             detail={"tool_name": tool_name, "arguments": tool_args, **matched_rule},
         )
-        return await _execute(None, payload, forward_headers, tool_name, submitted_by, ip_address)
+        return await _execute(None, payload, forward_headers, tool_name, submitted_by, ip_address, outcome)
 
     action_id = f"act_{uuid.uuid4().hex[:12]}"
     session = _session_headers(forward_headers)
@@ -210,7 +232,9 @@ async def process_mcp_call(
     # The database is the source of truth for the decision.
     row = db.get_action(action_id) or {}
     if row.get("status") == "APPROVED":
-        return await _execute(action_id, payload, forward_headers, tool_name, row.get("resolved_by"), ip_address)
+        return await _execute(
+            action_id, payload, forward_headers, tool_name, row.get("resolved_by"), ip_address, outcome
+        )
 
     why = row.get("rejection_reason") or "No reason provided."
     return _not_run(
@@ -323,6 +347,13 @@ def get_result(rpc_id: Any, action_id: Any, caller: str | None, caller_role: str
         result["structuredContent"] = meta
         return {"jsonrpc": "2.0", "id": rpc_id, "result": result}
     err = upstream.get("error") or (upstream.get("result") or {}).get("content")
+    if row["execution_status"] == "UNKNOWN":
+        return reply(
+            {"status": "APPROVED", "action_id": action_id, "execution": "UNKNOWN", "error": err},
+            "Approved and sent, but the upstream did not answer in time. Outcome unknown: the tool may have run. "
+            "Do not retry blindly; check whether it took effect first.",
+            is_error=True,
+        )
     return reply(
         {"status": "APPROVED", "action_id": action_id, "execution": "FAILED", "error": err},
         f"Approved, but the tool failed when it ran: {json.dumps(err)[:500]}",

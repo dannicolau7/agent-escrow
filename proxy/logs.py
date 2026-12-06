@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import sys
 from datetime import UTC, datetime
 from typing import Any
@@ -33,6 +34,29 @@ class JsonFormatter(logging.Formatter):
         return json.dumps(out, default=str)
 
 
+# A key in a URL query string, as uvicorn's access log would print it.
+_QUERY_SECRET = re.compile(r"(?i)\b(api[_-]?key|token|access_token)=[^&\s\"']*")
+
+
+def _redact(value: Any) -> Any:
+    return _QUERY_SECRET.sub(r"\1=[redacted]", value) if isinstance(value, str) else value
+
+
+class RedactQuerySecrets(logging.Filter):
+    """Remove keys from URLs before uvicorn's access log writes them.
+
+    /api/events takes its key as ?api_key= because EventSource cannot send
+    headers.  Start commands pass --no-access-log; this filter is the second
+    line for anyone who starts uvicorn without it.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        record.msg = _redact(record.msg)
+        if isinstance(record.args, tuple):
+            record.args = tuple(_redact(a) for a in record.args)
+        return True
+
+
 _configured = False
 
 
@@ -46,6 +70,9 @@ def setup() -> None:
     root.handlers[:] = [handler]
     root.setLevel(os.environ.get("ESCROW_LOG_LEVEL", "INFO").upper())
     root.propagate = False
+    access = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, RedactQuerySecrets) for f in access.filters):
+        access.addFilter(RedactQuerySecrets())
     _configured = True
 
 

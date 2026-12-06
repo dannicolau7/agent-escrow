@@ -80,9 +80,9 @@ class Stack:
         )
         _wait_http(f"{self.upstream_url}/_last", self.upstream)
 
-    def start_proxy(self, **extra) -> subprocess.Popen:
+    def start_proxy(self, access_log: bool = False, **extra) -> subprocess.Popen:
         self.proxy = subprocess.Popen(
-            # Same flags as the Dockerfile CMD.
+            # Same flags as the Dockerfile CMD (access_log=True is for the test of the log filter only).
             [
                 sys.executable,
                 "-m",
@@ -95,6 +95,7 @@ class Stack:
                 "--workers",
                 "1",
                 "--proxy-headers",
+                *([] if access_log else ["--no-access-log"]),
                 "--timeout-graceful-shutdown",
                 "5",
             ],
@@ -344,3 +345,86 @@ def test_async_mode_end_to_end(tmp_path):
         assert last["authorization"] == "Bearer upstream-token"
     finally:
         s.stop()
+
+
+# --- Found in trials against real MCP servers ---------------------------------
+
+
+def test_delete_ends_the_session_upstream(stack):
+    session = stack.rpc("initialize").headers["mcp-session-id"]
+    url, headers = f"{stack.url}/mcp", {"mcp-session-id": session}
+
+    # Only an agent may end a session, and nothing reaches the upstream otherwise.
+    assert httpx.delete(url, headers=headers).status_code == 401
+    assert httpx.delete(url, headers={**headers, "x-api-key": "k-viewer"}).status_code == 403
+    assert httpx.delete(url, headers={**headers, "x-api-key": "k-approver"}).status_code == 403
+    assert httpx.get(f"{stack.upstream_url}/_state").json()["ended"] == []
+    assert stack.rpc("ping", headers=headers).status_code == 200  # the session still works
+
+    r = httpx.delete(url, headers={**headers, "authorization": "Bearer k-agent", "x-api-key": "k-agent"})
+    assert r.status_code == 200
+    assert httpx.get(f"{stack.upstream_url}/_state").json()["ended"] == [session]
+    last = httpx.get(f"{stack.upstream_url}/_last").json()
+    assert last["http_method"] == "DELETE" and last["mcp_session_id"] == session
+    assert last["authorization"] == "Bearer upstream-token" and last["x_api_key"] is None
+
+    # The session is gone: the client is told so with the upstream's status and error.
+    r = stack.rpc("tools/list", headers=headers, rid=5)
+    assert r.status_code == 404
+    assert r.json() == {"jsonrpc": "2.0", "id": 5, "error": {"code": -32001, "message": "Session not found"}}
+    assert httpx.delete(url, headers={**headers, "x-api-key": "k-agent"}).status_code == 404
+
+    events = [row["event_type"] for row in stack.api("GET", "/api/audit", "k-viewer").json()]
+    assert events.count("session.ended") == 1 and events.count("session.end_failed") == 1
+
+
+def test_slow_tool_is_reported_as_outcome_unknown_and_did_run(tmp_path):
+    s = Stack(tmp_path)
+    s.start_upstream()
+    s.start_proxy(MCP_UPSTREAM_TIMEOUT="1")
+    try:
+        t, box = _call_in_background(s, "delete_user", {"id": 4, "sleep_seconds": 2})
+        action = s.wait_pending()[0]
+        s.api("POST", "/api/resolve", "k-approver", json={"action_id": action["id"], "decision": "APPROVED"})
+        t.join(15)
+        error = box["resp"].json()["error"]
+        assert "Outcome unknown" in error["message"] and "may have run" in error["message"]
+        assert error["data"] == {"escrow_execution": "UNKNOWN", "action_id": action["id"]}
+
+        row = next(r for r in s.api("GET", "/api/history?limit=10", "k-viewer").json() if r["id"] == action["id"])
+        assert (row["status"], row["execution_status"]) == ("APPROVED", "UNKNOWN")
+        events = [r["event_type"] for r in s.api("GET", f"/api/audit?action_id={action['id']}", "k-viewer").json()]
+        assert "action.execution_unknown" in events and "action.execution_failed" not in events
+
+        # The reason it must not be called a failure: the tool did finish on the upstream.
+        for _ in range(100):
+            if httpx.get(f"{s.upstream_url}/_state").json()["completed"] == ["delete_user"]:
+                break
+            time.sleep(0.05)
+        assert httpx.get(f"{s.upstream_url}/_state").json()["completed"] == ["delete_user"]  # ran once, no retry
+    finally:
+        s.stop()
+
+
+@pytest.mark.parametrize("access_log", [False, True])
+def test_event_stream_key_is_not_written_to_the_logs(tmp_path, access_log):
+    s = Stack(tmp_path)
+    s.start_upstream()
+    proxy = s.start_proxy(access_log=access_log)
+    try:
+        with httpx.stream("GET", f"{s.url}/api/events?api_key=k-viewer", timeout=5.0) as r:
+            assert r.status_code == 200  # the key in the URL still works on this path
+        assert httpx.get(f"{s.url}/api/events?api_key=wrong-key-value", timeout=5.0).status_code == 403
+        assert httpx.post(f"{s.url}/mcp?api_key=k-agent", json={}, timeout=5.0).status_code == 401
+        s.rpc("tools/call", {"name": "get_user", "arguments": {}})
+    finally:
+        s.stop()
+    assert proxy.stdout is not None
+    output = proxy.stdout.read().decode()
+    assert "server.started" in output  # we are reading the real log
+    for key in ("k-viewer", "k-agent", "wrong-key-value", "upstream-token"):
+        assert key not in output
+    if access_log:
+        assert "/api/events?api_key=[redacted]" in output
+    else:
+        assert "/api/events" not in output
