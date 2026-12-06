@@ -4,3 +4,5 @@ pytest-asyncio>=0.23.0
 ruff==0.8.4
 pyright==1.1.391
 pre-commit>=3.7
+# The official MCP client, for the end-to-end test that a real client works through the signer.
+mcp>=1.30
