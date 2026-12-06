@@ -77,6 +77,23 @@ def agent_signature_mode() -> str:
     return mode if mode in AGENT_SIGNATURE_MODES else "required"
 
 
+REJECTION_STYLES = ("error", "tool_result")
+
+
+def rejection_style() -> str:
+    """How a held call that will not run is reported to the agent (wait mode).
+
+    error        a JSON-RPC error (the default, and what earlier versions did). Most client
+                 libraries raise an exception, which can end an agent's run.
+    tool_result  a normal tool result marked isError, with the reviewer's reason as text, so
+                 the model can read why and carry on.
+
+    Either way the call does not run. An unknown value refuses to start (validate_startup).
+    """
+    style = os.environ.get("ESCROW_REJECTION_STYLE", "").strip().lower() or "error"
+    return style if style in REJECTION_STYLES else "error"
+
+
 def public_authority() -> str:
     """The host agents sign, when it is not the Host header this process sees.
 
@@ -125,6 +142,11 @@ def validate_startup() -> None:
     if raw_mode not in AUTO_APPROVE_MODES:
         raise ConfigError(
             f"Refusing to start: ESCROW_AUTO_APPROVE must be one of {', '.join(AUTO_APPROVE_MODES)}, not {raw_mode!r}."
+        )
+    raw_style = os.environ.get("ESCROW_REJECTION_STYLE", "").strip().lower() or "error"
+    if raw_style not in REJECTION_STYLES:
+        raise ConfigError(
+            f"Refusing to start: ESCROW_REJECTION_STYLE must be one of {', '.join(REJECTION_STYLES)}, not {raw_style!r}."
         )
     raw_signatures = os.environ.get("ESCROW_AGENT_SIGNATURES", "off").strip().lower()
     if raw_signatures not in AGENT_SIGNATURE_MODES:

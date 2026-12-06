@@ -91,10 +91,11 @@ class Signed:
 
 
 @pytest.fixture
-def signed(tmp_path, binary):
+def signed(tmp_path, binary, request):
+    # A test can pass extra proxy settings with @pytest.mark.parametrize("signed", [{...}], indirect=True).
     stack = Stack(tmp_path)
     stack.start_upstream()
-    stack.start_proxy(ESCROW_AGENT_SIGNATURES="required")
+    stack.start_proxy(ESCROW_AGENT_SIGNATURES="required", **getattr(request, "param", {}))
     s = Signed(stack, binary, tmp_path)
     s.start()
     yield s
@@ -252,3 +253,20 @@ async def test_the_official_mcp_client_without_the_signer_is_refused(signed):
     assert any(isinstance(c, MCPError) for c in _causes(caught.value)), _causes(caught.value)
     failures = signed.stack.api("GET", "/api/agent-identity", "k-viewer").json()["failures"]
     assert failures and failures[0]["refused"] and "not signed" in failures[0]["reason"]
+
+
+@pytest.mark.parametrize("signed", [{"ESCROW_REJECTION_STYLE": "tool_result"}], indirect=True)
+async def test_with_the_tool_result_style_a_rejection_does_not_raise_in_the_client(signed):
+    async with streamable_http_client(f"{signed.url}/mcp") as streams:
+        async with ClientSession(streams[0], streams[1]) as session:
+            await session.initialize()
+            reviewer = _decide_next(signed.stack, "REJECTED", "not today")
+            answer = await session.call_tool("transfer_funds", {"amount": 5})  # no exception
+            reviewer.join(10)
+            assert answer.is_error is True
+            assert "REJECTED by reviewer: not today" in answer.content[0].text
+            # The session is still usable, so an agent can carry on with something else.
+            safe = await session.call_tool("get_user", {"id": 1})
+            assert "fake upstream ran get_user" in safe.content[0].text
+    history = signed.stack.api("GET", "/api/history?limit=10", "k-viewer").json()
+    assert [(a["tool_name"], a["status"]) for a in history] == [("transfer_funds", "REJECTED")]

@@ -47,6 +47,8 @@ To make each agent prove itself on every request, register a signing key for it 
 
 Client request timeouts matter: many clients give up after ~60 s, but a review can take minutes. Either raise the client's timeout above `ESCROW_HOLD_TIMEOUT` (or enable its reset-on-progress option; the proxy sends progress heartbeats), or set `ESCROW_HOLD_MODE=async` so held calls answer immediately and the agent polls `escrow_get_result`. See "Client timeouts" in the README.
 
+If an agent's run ends whenever a reviewer says no, set `ESCROW_REJECTION_STYLE=tool_result`: the rejection then comes back as a tool result marked as an error, with the reviewer's reason, instead of a protocol error that the client library raises as an exception.
+
 The upstream must speak MCP over Streamable HTTP. Servers that only support stdio need an HTTP bridge in front of them (for example `mcp-proxy` / `supergateway`).
 
 ## Policies
