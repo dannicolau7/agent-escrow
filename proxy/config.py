@@ -62,23 +62,73 @@ def policy_source() -> dict[str, str]:
     return dict(_LOADED_FROM)
 
 
+_RULES_KEYS = {"auto_approve_verbs", "auto_approve_prefixes", "chain_words", "mutations"}
+_MUTATION_KEYS = {"words", "pattern", "risk_level", "category", "override_read"}
+
+
+def _list_of_names(value: Any, where: str) -> None:
+    """`words: delete` (text, not a list) would be read letter by letter and match nothing."""
+    if not isinstance(value, list) or not all(isinstance(v, str) and v.strip() for v in value):
+        raise PolicyError(f"{where} must be a list of names (write [] for none)")
+
+
 def _check_shape(policies: Any) -> dict[str, Any]:
+    """Refuse anything the name rules below would misread, skip or trip over.  They read
+    this data on every call: a mistake found only then is a rule that silently does not
+    apply, or an error in place of a decision."""
     if not isinstance(policies, dict) or not policies:
         raise PolicyError("the file is empty or is not a mapping of sections (rules, argument_rules, ...)")
     unknown = sorted(str(k) for k in set(policies) - _TOP_LEVEL_KEYS)
     if unknown:
         raise PolicyError(f"unknown section(s) {unknown}; expected {sorted(_TOP_LEVEL_KEYS)}")
     for key in ("always_hold", "always_allow"):
-        if policies.get(key) is not None and not isinstance(policies[key], list):
-            raise PolicyError(f"{key} must be a list of tool names")
-    rules = policies.get("rules")
-    if rules is not None and not isinstance(rules, dict):
-        raise PolicyError("rules must be a mapping (auto_approve_verbs, chain_words, mutations)")
-    if rules and rules.get("mutations") is not None and not isinstance(rules["mutations"], list):
-        raise PolicyError("rules.mutations must be a list")
+        if key in policies:
+            if not isinstance(policies[key], list):
+                raise PolicyError(f"{key} must be a list of tool names (write [] for none)")
+            _list_of_names(policies[key], key)
+    if "rules" in policies:
+        rules = policies["rules"]
+        if not isinstance(rules, dict):
+            raise PolicyError("rules must be a mapping (auto_approve_verbs, chain_words, mutations)")
+        unknown = sorted(str(k) for k in set(rules) - _RULES_KEYS)
+        if unknown:
+            raise PolicyError(f"rules: unknown key(s) {unknown}; expected {sorted(_RULES_KEYS)}")
+        for key in ("auto_approve_verbs", "auto_approve_prefixes", "chain_words"):
+            if key in rules:
+                _list_of_names(rules[key], f"rules.{key}")
+        if "mutations" in rules:
+            if not isinstance(rules["mutations"], list):
+                raise PolicyError("rules.mutations must be a list")
+            for i, rule in enumerate(rules["mutations"]):
+                _check_mutation(rule, f"rules.mutations[{i}]")
     if str(policies.get("default_action", "hold")).strip().lower() != "hold":
         raise PolicyError("default_action must be 'hold': a tool that no rule matches is always held")
     return policies
+
+
+def _check_mutation(rule: Any, where: str) -> None:
+    if not isinstance(rule, dict):
+        raise PolicyError(f"{where}: must be a mapping (words, pattern, risk_level, category, override_read)")
+    unknown = sorted(str(k) for k in set(rule) - _MUTATION_KEYS)
+    if unknown:  # "overide_read: true" would leave "get_user_delete" a read
+        raise PolicyError(f"{where}: unknown key(s) {unknown}; expected {sorted(_MUTATION_KEYS)}")
+    if "words" in rule:
+        _list_of_names(rule["words"], f"{where}.words")
+    if "pattern" in rule:
+        if not isinstance(rule["pattern"], str) or not rule["pattern"]:
+            raise PolicyError(f"{where}.pattern must be a regex")
+        try:
+            re.compile(rule["pattern"], re.IGNORECASE)
+        except re.error as exc:
+            raise PolicyError(f"{where}.pattern: invalid regex {rule['pattern']!r}: {exc}") from exc
+    if not rule.get("words") and not rule.get("pattern"):
+        raise PolicyError(f"{where}: needs words or a pattern, or it matches nothing")
+    if "risk_level" in rule and not (isinstance(rule["risk_level"], str) and rule["risk_level"] in RISK_ORDER):
+        raise PolicyError(f"{where}.risk_level must be one of {sorted(RISK_ORDER)}")
+    if "category" in rule and not isinstance(rule["category"], str):
+        raise PolicyError(f"{where}.category must be text")
+    if "override_read" in rule and not isinstance(rule["override_read"], bool):
+        raise PolicyError(f"{where}.override_read needs true or false")
 
 
 def load_policy() -> dict[str, Any]:
@@ -91,6 +141,9 @@ def load_policy() -> dict[str, Any]:
     global _POLICIES, _ARG_RULES, _LOADED_FROM
     path = policy_path()
     try:
+        if path.exists() and not path.is_file():
+            # A directory; or a pipe or device, which would be read for ever.
+            raise PolicyError("cannot be read (not a regular file)")
         raw = path.read_bytes()
         # Validate before swapping in, so a broken file never half-applies.
         # _NoDuplicateKeys is a SafeLoader: it builds plain data only.

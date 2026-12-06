@@ -29,7 +29,11 @@ Condition keys are one of:
 together, so a command cannot arrive in pieces that are harmless one by one:
 a list of words is read as one line too (``argv: ["rm", "-rf", "/"]``), and
 ``"~regex"`` reads all the matching arguments as one line too
-(``command: "rm", args: ["-rf", "/"]``).  Not with ``read_as: path``.
+(``command: "rm", args: ["-rf", "/"]``), in every order: the agent chooses the
+order of the keys it sends.  (For the other orders a long argument is cut to
+its two ends, so a regex meant to match across arguments should not need more
+than a few hundred characters of any one of them.)  Not with ``read_as: path``.
+A number at the end of an argument name is ignored (``file1``, ``path_2``).
 
 Operators: ``regex``, ``not_regex``, ``equals``, ``in``, ``gt``, ``gte``,
 ``lt``, ``lte``, ``exists``.  Regexes ignore case; start one with ``(?x)`` to
@@ -41,7 +45,8 @@ rule is not fooled by how it is written:
 * ``read_as: path``  the regex is tried on the text as sent and on the ways
   the same path can be spelled: percent-decoded (repeatedly), backslashes as
   ``/``, ``./`` ``../`` and doubled slashes resolved, trailing dots and spaces
-  dropped, Unicode look-alikes folded, tabs and newlines removed.  A hold rule
+  dropped, Unicode look-alikes folded, tabs, newlines, invisible characters and
+  control characters at either end removed.  A hold rule
   matches when ANY spelling matches; an allow rule needs EVERY spelling.
 * ``read_as: sql``   string literals, quoted identifiers and comments are
   blanked first, so ``WHERE note = 'please delete'`` is not a DELETE.  This is
@@ -71,6 +76,11 @@ Fail-closed semantics
   comparisons take real numbers, never text such as ``"49"``; ``lt``/``lte``
   needs a lower bound, or ``-5000`` would pass; and an argument with no
   condition that is not listed in ``other_args`` means no match.
+* ``"*"`` and ``"~regex"`` conditions also count as matched when the call is
+  too big to read in bounded time: more than 5,000 keys and values, argument
+  names of 100,000 characters in all, or 400,000 characters of text for one
+  condition to read (each spelling of a path counts, and each value counts 50
+  more).  Reading a call must never take long, whatever is sent.
 * A missing argument never matches either kind, except via ``exists: false``.
 * String comparisons ignore case and surrounding whitespace.
 * Policy mistakes (unknown keys, bad regex, allow rule without a tool
@@ -81,6 +91,7 @@ Fail-closed semantics
 from __future__ import annotations
 
 import functools
+import itertools
 import math
 import re
 import unicodedata
@@ -90,6 +101,14 @@ from typing import Any
 from urllib.parse import unquote
 
 MAX_VALUE_CHARS = 100_000  # longer strings are "uncheckable"
+# Limits that keep one call cheap to read whatever an agent sends.  Past any of them a
+# "*" or "~regex" condition cannot check the call, and so it holds.
+MAX_ITEMS = 5_000  # keys and values in one call
+MAX_NAME_CHARS = 100_000  # all argument names of one call together
+MAX_TEXT_CHARS = 4 * MAX_VALUE_CHARS  # text one condition reads: every value, every reading of it
+_COST_OF_A_SEARCH = 50  # a regex search on a short text costs about what 50 characters do
+_MAX_ARGS_IN_EVERY_ORDER = 4  # 24 orders; more arguments than that are read two at a time
+_END_CHARS = 400  # of a long argument, what is read next to another argument
 RISK_ORDER = {"LOW": 0, "MEDIUM": 1, "HIGH": 2, "CRITICAL": 3}
 
 _OPS = {"regex", "not_regex", "equals", "in", "gt", "gte", "lt", "lte", "exists"}
@@ -402,6 +421,18 @@ def sql_code(text: str) -> str:
 # --- read_as: path -----------------------------------------------------------
 _MAX_DECODE_ROUNDS = 5
 _SKIPPED_BY_URL_PARSERS = str.maketrans("", "", "\t\r\n")
+# URL parsers drop control characters and spaces at both ends ("\x01http://host" is a URL).
+_C0_AND_SPACE = "".join(chr(c) for c in range(0x21))
+
+
+# Built once, at import (a tenth of a second), so that no request has to wait for it.
+_INVISIBLE = {c: None for c in range(0x110000) if unicodedata.category(chr(c)) == "Cf"}
+
+
+def _visible(text: str) -> str:
+    """`text` without format characters (zero-width space and joiners, direction marks,
+    BOM).  HFS+ ignores them in file names, so ".e\u200cnv" opens ".env" on a Mac."""
+    return text if text.isascii() else text.translate(_INVISIBLE)
 
 
 def _tidy_path(path: str) -> str:
@@ -421,7 +452,6 @@ def _tidy_path(path: str) -> str:
     return ("/" if path.startswith("/") else "") + "/".join(parts)
 
 
-@functools.lru_cache(maxsize=8)  # several rules read the same argument of one call
 def path_forms(text: str) -> tuple[str, ...]:
     """The ways the path, key or URI in `text` may be read by whatever opens it.
 
@@ -429,6 +459,12 @@ def path_forms(text: str) -> tuple[str, ...]:
     Windows, so a hold rule tries its regex on every form.  Raises _Unchecked when the text
     is still percent-encoded after several rounds: nothing honest looks like that.
     """
+    # Several rules read the same arguments of one call: every path of a short list of
+    # them is kept, and the last few long ones.
+    return _short_path_forms(text) if len(text) <= 128 else _long_path_forms(text)
+
+
+def _path_forms(text: str) -> tuple[str, ...]:
     decoded = [text]
     for _ in range(_MAX_DECODE_ROUNDS):
         nxt = unquote(decoded[-1])
@@ -439,16 +475,31 @@ def path_forms(text: str) -> tuple[str, ...]:
         if unquote(decoded[-1]) != decoded[-1]:
             raise _Unchecked
     forms: dict[str, None] = {}  # a set that keeps its order
+    seen: set[str] = set()  # most of the readings below are the same text again
+    chars = 0
     for d in decoded:
-        for u in (d, unicodedata.normalize("NFKC", d)):
+        folded = unicodedata.normalize("NFKC", d)
+        if len(folded) > MAX_VALUE_CHARS:
+            raise _Unchecked  # some characters fold to eighteen: too long to check after all
+        for u in (d, folded, _visible(folded)):
             for cut in (u, u.split("\x00", 1)[0]):  # some readers stop at a NUL
-                clean = cut.translate(_SKIPPED_BY_URL_PARSERS).strip()
+                clean = cut.translate(_SKIPPED_BY_URL_PARSERS).strip(_C0_AND_SPACE)
                 for c in (cut, clean):
+                    if c in seen:
+                        continue
+                    seen.add(c)
                     slashed = c.replace("\\", "/")
-                    forms[c] = None
-                    forms[slashed] = None
-                    forms[_tidy_path(slashed)] = None
+                    for form in (c, slashed, _tidy_path(slashed)):
+                        if form not in forms:
+                            forms[form] = None
+                            chars += len(form)
+                    if chars > MAX_TEXT_CHARS:
+                        raise _Unchecked  # a long text with many readings: too much to check
     return tuple(forms)
+
+
+_short_path_forms = functools.lru_cache(maxsize=2 * MAX_ITEMS)(_path_forms)
+_long_path_forms = functools.lru_cache(maxsize=8)(_path_forms)
 
 
 def _texts(cond: Condition, value: Any) -> tuple[str, ...]:
@@ -462,13 +513,22 @@ def _texts(cond: Condition, value: Any) -> tuple[str, ...]:
 
 def _arg_name(key: str) -> str:
     """An argument name in snake_case: `requestFilePath` → `request_file_path`."""
+    # Several rules ask about the same names of one call.  Long names are not kept.
+    return _snake_case(key) if len(key) <= 64 else _snake_case.__wrapped__(key)
+
+
+@functools.lru_cache(maxsize=2 * MAX_ITEMS)
+def _snake_case(key: str) -> str:
     spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", key)
     spaced = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", spaced)
     return "_".join(w for w in re.split(r"[^A-Za-z0-9]+", spaced.lower()) if w)
 
 
-def _check_value(cond: Condition, value: Any, strict: bool = False) -> bool:
-    """Evaluate every operator of one condition.  Raises _Unchecked."""
+def _check_value(cond: Condition, value: Any, strict: bool = False, budget: list[int] | None = None) -> bool:
+    """Evaluate every operator of one condition.  Raises _Unchecked.
+
+    `budget` is what is left of MAX_TEXT_CHARS for a condition that reads many values; the
+    texts read here are taken off it, and _Unchecked is raised when it runs out."""
     # With read_as there can be several readings of one value.  A hold rule (not strict)
     # is satisfied by any of them; an allow rule (strict) needs all of them.
     some = all if strict else any
@@ -476,7 +536,12 @@ def _check_value(cond: Condition, value: Any, strict: bool = False) -> bool:
         if op == "exists":
             ok = expected  # value is present here
         elif op == "regex":
-            ok = some(bool(cond.regexes["regex"].search(t)) for t in _texts(cond, value))
+            texts = _texts(cond, value)
+            if budget is not None:
+                budget[0] -= sum(len(t) + _COST_OF_A_SEARCH for t in texts)
+                if budget[0] < 0:
+                    raise _Unchecked
+            ok = some(bool(cond.regexes["regex"].search(t)) for t in texts)
         elif op == "not_regex":
             ok = some(not cond.regexes["not_regex"].search(t) for t in _texts(cond, value))
         elif op == "equals":
@@ -510,14 +575,73 @@ def _leaves(value: Any, depth: int = 0):
         yield value
 
 
-def _named(args: Any, name: re.Pattern[str], depth: int = 0) -> Iterator[Any]:
-    """Every key and scalar under an argument whose name matches (for a '~regex' path)."""
+def _name_matches(name: re.Pattern[str], key: str) -> bool:
+    """Whether an argument name matches.  A number at the end does not make it another
+    kind of argument: `file1`, `path_2` and `command2` are a file, a path and a command."""
+    snake = _arg_name(key)
+    return bool(name.search(snake) or name.search(snake.rstrip("0123456789").rstrip("_")))
+
+
+def _check_size(args: Any) -> None:
+    """Raise _Unchecked for a call with too many keys and values, or too much text in its
+    argument names, to read in bounded time."""
+    items = name_chars = 0
+    todo = [args]
+    while todo:
+        value = todo.pop()
+        if isinstance(value, dict):
+            items += len(value)
+            name_chars += sum(len(k) for k in value if isinstance(k, str))
+            todo.extend(value.values())
+        elif isinstance(value, list):
+            items += len(value)
+            todo.extend(value)
+        if items > MAX_ITEMS or name_chars > MAX_NAME_CHARS:
+            raise _Unchecked
+
+
+def _pieces(value: Any, depth: int = 0) -> Iterator[list[Any]]:
+    """The keys and scalars under one argument, in pieces whose order is fixed.
+
+    A list keeps its order (`["rm", "-rf", "/"]` is one piece).  The entries of an object
+    do not: the agent chooses the order of the keys it sends, so each entry is a piece of
+    its own (`{"argv": ["-rf", "/"], "program": "rm"}` is two)."""
+    if depth > 32:
+        raise _Unchecked
+    if isinstance(value, dict):
+        for k, v in value.items():
+            parts = list(_pieces(v, depth + 1))
+            if len(parts) == 1:
+                yield [k, *parts[0]]  # "program rm", "argv -rf /"
+            else:
+                yield [k]
+                yield from parts
+    elif isinstance(value, list):
+        run: list[Any] = []
+        for v in value:
+            parts = list(_pieces(v, depth + 1))
+            if len(parts) == 1 and not isinstance(v, dict):
+                run.extend(parts[0])
+                continue
+            if run:
+                yield run
+                run = []
+            yield from parts
+        if run:
+            yield run
+    elif value is not None:
+        yield [value]
+
+
+def _named(args: Any, name: re.Pattern[str], depth: int = 0) -> Iterator[list[Any]]:
+    """For each argument whose name matches (for a '~regex' path), the keys and scalars
+    under it, in pieces (see _pieces)."""
     if depth > 32:
         raise _Unchecked
     if isinstance(args, dict):
         for k, v in args.items():
-            if isinstance(k, str) and name.search(_arg_name(k)):
-                yield from _leaves(v, depth + 1)
+            if isinstance(k, str) and _name_matches(name, k):
+                yield from _pieces(v, depth + 1)
             else:
                 yield from _named(v, name, depth + 1)
     elif isinstance(args, list):
@@ -539,6 +663,31 @@ def _word_lists(value: Any, depth: int = 0) -> Iterator[str]:
             yield from _word_lists(v, depth + 1)
 
 
+def _ends(line: str) -> str:
+    """A long line cut to its two ends.  The line break in the middle keeps a regex from
+    matching across the cut as if the ends were next to each other on one line."""
+    if len(line) <= 2 * _END_CHARS:
+        return line
+    return f"{line[:_END_CHARS]}\n{line[-_END_CHARS:]}"
+
+
+def _in_other_orders(lines: list[str]) -> Iterator[str]:
+    """`lines` joined in the orders an upstream may put them in, other than as sent.
+
+    What matters is which argument ends up next to which, so a long one is cut to its two
+    ends.  Up to four arguments are joined in every order; more than that two at a time,
+    each pair both ways round.  Raises _Unchecked when even that is too much to read."""
+    short = [_ends(line) for line in lines]
+    if len(short) <= _MAX_ARGS_IN_EVERY_ORDER:
+        for order in itertools.permutations(short):
+            yield " ".join(order)
+        return
+    if 2 * (len(short) - 1) * sum(len(line) + 1 for line in short) > MAX_TEXT_CHARS:
+        raise _Unchecked
+    for a, b in itertools.permutations(short, 2):
+        yield f"{a} {b}"
+
+
 def _candidates(cond: Condition, args: Any) -> Iterator[Any]:
     """What a '*' or '~regex' condition looks at.
 
@@ -546,7 +695,10 @@ def _candidates(cond: Condition, args: Any) -> Iterator[Any]:
     command cannot be passed in pieces that are harmless one by one:
       * a list of words is also read as one line (`argv: ["rm", "-rf", "/"]`);
       * for '~regex', all the matching arguments are also read as one line
-        (`command: "rm", args: ["-rf", "/"]`).
+        (`command: "rm", args: ["-rf", "/"]`).  The agent chooses the order of the keys
+        in the JSON it sends and the upstream does not care, so `args` before `command`
+        must read the same: the arguments are also joined in the other orders (see
+        _in_other_orders).
     Not with `read_as: path`, where each item is a path of its own.
     """
     if cond.name_pattern is None:
@@ -554,17 +706,24 @@ def _candidates(cond: Condition, args: Any) -> Iterator[Any]:
         if cond.read_as != "path":
             yield from _word_lists(args)
         return
-    found = list(_named(args, cond.name_pattern))
-    yield from found
-    if cond.read_as != "path" and len(found) > 1:
-        yield " ".join(_as_text(v) for v in found)
+    pieces = list(_named(args, cond.name_pattern))
+    for piece in pieces:
+        yield from piece
+    if cond.read_as == "path" or sum(len(piece) for piece in pieces) < 2:
+        return
+    lines = [" ".join(_as_text(v) for v in piece) for piece in pieces]
+    yield " ".join(lines)
+    if len(lines) > 1:
+        yield from _in_other_orders(lines)
 
 
 def _condition_matches(rule: ArgRule, cond: Condition, args: Any) -> bool:
     hold = rule.action == "hold"
     if cond.path == "*" or cond.name_pattern is not None:
         try:
-            return any(_check_value(cond, found) for found in _candidates(cond, args))
+            _check_size(args)
+            budget = [MAX_TEXT_CHARS]
+            return any(_check_value(cond, found, budget=budget) for found in _candidates(cond, args))
         except _Unchecked:
             return True  # hold-only path: can't check → hold
     value = _lookup(args, cond.path)

@@ -102,7 +102,12 @@ def policy_path() -> Path | None:
     has a mistake in it the proxy refuses to start; it never falls back to the shipped file.
     """
     raw = os.environ.get("ESCROW_POLICY_PATH", "").strip()
-    return Path(raw).expanduser() if raw else None
+    if not raw:
+        return None
+    try:
+        return Path(raw).expanduser()
+    except RuntimeError:  # "~nobody/policy.yaml": no such user
+        return Path(raw)  # not a file that exists, so loading it refuses
 
 
 def public_authority() -> str:

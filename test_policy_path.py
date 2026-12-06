@@ -97,6 +97,31 @@ BROKEN = [
     ("always_allow: {web_search: true}\n", "always_allow must be a list"),
     ("rules: [get]\n", "rules must be a mapping"),
     ("rules: {mutations: {words: [delete]}}\n", "mutations must be a list"),
+    # Mistakes that used to load: the rule then matched nothing, or every call raised.
+    ("always_hold:\n", "always_hold must be a list"),
+    ("always_allow:\n", "always_allow must be a list"),
+    ("always_allow: [on]\n", "always_allow must be a list of names"),  # YAML reads `on` as true
+    ("always_hold: [[deploy]]\n", "always_hold must be a list of names"),
+    ("rules:\nalways_hold: [deploy]\n", "rules must be a mapping"),
+    ("rules: {mutatoins: []}\n", "unknown key"),
+    ("rules: {mutations: }\n", "mutations must be a list"),
+    ("rules: {mutations: [delete]}\n", "must be a mapping"),
+    ("rules: {mutations: [{words: delete}]}\n", "words must be a list of names"),  # read letter by letter
+    ("rules: {mutations: [{words: [delete, no]}]}\n", "words must be a list of names"),
+    ("rules: {mutations: [{words: []}]}\n", "needs words or a pattern"),
+    ("rules: {mutations: [{risk_level: HIGH}]}\n", "needs words or a pattern"),
+    ("rules: {mutations: [{pattern: '('}]}\n", "invalid regex"),
+    ("rules: {mutations: [{pattern: [a]}]}\n", "pattern must be a regex"),
+    ("rules: {mutations: [{words: [delete], risk_level: SUPERBAD}]}\n", "risk_level must be one of"),
+    ("rules: {mutations: [{words: [delete], risk_level: [HIGH]}]}\n", "risk_level must be one of"),
+    ("rules: {mutations: [{words: [delete], overide_read: true}]}\n", "unknown key"),
+    ("rules: {mutations: [{words: [delete], override_read: sometimes}]}\n", "override_read needs true or false"),
+    ("rules: {mutations: [{words: [delete], category: [A]}]}\n", "category must be text"),
+    ("rules: {auto_approve_verbs: get}\n", "auto_approve_verbs must be a list"),
+    ("rules: {auto_approve_verbs: }\n", "auto_approve_verbs must be a list"),
+    ("rules: {chain_words: and}\n", "chain_words must be a list"),  # "get_and_delete" would be a read
+    ("rules: {chain_words: }\n", "chain_words must be a list"),
+    ("rules: {auto_approve_prefixes: get_}\n", "auto_approve_prefixes must be a list"),
     ("default_action: allow\n", "default_action must be 'hold'"),
     ("rules: {}\nargument_rules:\n  - {action: hold, when: {q: {regx: x}}}\n", "unknown operator"),
     # The second block would silently replace the first.
@@ -130,6 +155,46 @@ def test_missing_unreadable_or_wrong_kind_of_file_refuses_to_load(tmp_path, monk
     monkeypatch.setenv("ESCROW_POLICY_PATH", str(binary))
     with pytest.raises(PolicyError, match="not UTF-8"):
         load_policy()
+
+
+def test_a_pipe_or_device_is_refused_without_being_read(tmp_path, monkeypatch):
+    # A pipe would be read until someone writes to it, /dev/zero until memory runs out.
+    pipe = tmp_path / "policy.yaml"
+    os.mkfifo(pipe)
+    link = tmp_path / "link.yaml"
+    link.symlink_to("/dev/zero")
+    for path in (pipe, link, "/dev/zero", "/dev/null"):
+        monkeypatch.setenv("ESCROW_POLICY_PATH", str(path))
+        with pytest.raises(PolicyError, match="not a regular file"):
+            load_policy()
+    monkeypatch.setenv("ESCROW_POLICY_PATH", "~no-such-user-here/policy.yaml")
+    with pytest.raises(PolicyError, match="cannot be read"):
+        load_policy()
+
+
+def test_name_rules_in_an_own_file_keep_working_after_the_stricter_check(tmp_path, monkeypatch):
+    _own(
+        tmp_path,
+        monkeypatch,
+        """
+        rules:
+          auto_approve_verbs: [get]
+          auto_approve_prefixes: [fetch_]
+          chain_words: []
+          mutations:
+            - {words: [delete], risk_level: CRITICAL, category: DATABASE, override_read: true}
+            - {pattern: "^nuke", risk_level: HIGH}
+            - {words: [update]}
+        always_hold: []
+        always_allow: []
+        """,
+    )
+    load_policy()
+    assert classify_tool_call("get_user")["action"] == "AUTO_APPROVE"
+    assert classify_tool_call("fetch_page")["action"] == "AUTO_APPROVE"
+    assert classify_tool_call("get_user_delete")["risk_level"] == "CRITICAL"
+    assert classify_tool_call("nuke_it")["risk_level"] == "HIGH"
+    assert classify_tool_call("update_user")["risk_level"] == "MEDIUM"
 
 
 def test_a_failed_load_never_falls_back_to_the_shipped_file(tmp_path, monkeypatch):

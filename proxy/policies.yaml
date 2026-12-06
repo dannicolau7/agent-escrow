@@ -115,8 +115,8 @@ argument_rules:
         regex: |-
           (?x)
             \.env(?:rc|s)?(?![a-z0-9]) (?! \.(?:example|sample|template|dist)$ )
-          | (?<![a-z0-9]) id_(?:rsa|dsa|ecdsa|ed25519) (?! [\w.-]*\.pub$ )
-          | (?:^|/)\.ssh(?:/|$) (?! [\w.-]+\.pub$ )
+          | (?<![a-z0-9]) id_(?:rsa|dsa|ecdsa|ed25519) (?! [\w.-]{0,100}+ (?<=\.pub) $ )
+          | (?:^|/)\.ssh(?:/|$) (?! [\w.-]{1,100}+ (?<=\.pub) $ )
           | (?:^|/)\.(?:aws|azure|gnupg)(?:/|$)
           | (?:^|/)\.config/(?:gcloud|gh|op|rclone)(?:/|$)
           | (?:^|/)\.kube/config
@@ -125,7 +125,7 @@ argument_rules:
           | (?:^|/)[._](?:netrc|npmrc|yarnrc|pypirc|pgpass|git-credentials|my\.cnf|htpasswd|vault-token|terraformrc|s3cfg|dockercfg)(?![a-z0-9_-])
           | \.(?:pem|key|p12|pfx|jks|keystore|ppk|kdbx|ovpn|tfstate|tfvars)(?![a-z0-9_-])
           | (?:^|/)etc/(?:shadow|gshadow|sudoers)
-          | (?:^|/)proc/[^/]+/environ
+          | (?:^|/)proc/(?:[^/]+/){1,4}environ          # /proc/1/environ, /proc/1/task/1/environ
           | (?:^|/)run/secrets(?:/|$)
           | (?:^|/)(?:kubeconfig|authorized_keys|wallet\.dat)(?![a-z0-9_-])
           | (?:^|/)\.?(?:secrets?|credentials?)(?:\.(?!(?:md|mdx|rst|adoc|html?)$)[a-z0-9]+)?$
@@ -142,14 +142,14 @@ argument_rules:
           (?x)
             (?:^|[\s'"=:<>|;&(,@/\\]) \.env(?:rc|s)?(?![a-z0-9])
                 (?! \.(?:example|sample|template|dist)(?:$|[\s'";|&)]) )
-          | (?<![a-z0-9]) id_(?:rsa|dsa|ecdsa|ed25519) (?! [\w.-]*\.pub(?:$|[\s'";|&)]) )
-          | (?:^|[\s'"=:<>|;&(,@/\\]) \.ssh[/\\] (?! [\w.-]+\.pub(?:$|[\s'";|&)]) )
+          | (?<![a-z0-9]) id_(?:rsa|dsa|ecdsa|ed25519) (?! [\w.-]{0,100}+ (?<=\.pub) (?:$|[\s'";|&)]) )
+          | (?:^|[\s'"=:<>|;&(,@/\\]) \.ssh[/\\] (?! [\w.-]{1,100}+ (?<=\.pub) (?:$|[\s'";|&)]) )
           | (?:^|[\s'"=:<>|;&(,@/\\]) \.(?:aws|azure|gnupg)[/\\]
           | \.kube[/\\]config | \.docker[/\\]config\.json
           | (?:^|[\s'"=:<>|;&(,@/\\]) \.(?:netrc|npmrc|pypirc|pgpass|git-credentials|vault-token)(?![a-z0-9_-])
           | \.(?:pem|p12|pfx|ppk|kdbx)(?![a-z0-9_-])
           | [/\\]etc[/\\](?:shadow|gshadow|sudoers)
-          | [/\\]proc[/\\][^/\\\s]+[/\\]environ
+          | [/\\]proc[/\\](?:[^/\\\s]+[/\\]){1,4}environ
           | run[/\\]secrets[/\\]
           | \bprintenv\b
 
@@ -189,7 +189,10 @@ argument_rules:
         read_as: path
         regex: |-
           (?x)
-            ^ (?:https?|ftps?|wss?) :          # also http:/host and http:host, which URL parsers accept
+            ^ <? (?:[a-z][a-z0-9+.-]*:{1,2})* (?:https?|ftps?|wss?) :
+                # http://host, and http:/host and http:host, which URL parsers accept; also with
+                # what some readers take off the front first: url:http://, <http://...>,
+                # jar:http://, view-source:, and fsspec's simplecache::https://
           | ^ (?!file:) [a-z][a-z0-9+.-]* ://  # any other scheme with a host: sftp, smb, s3, ...
           | ^ file: // (?! / | localhost/ )    # file://host/share is a network path on Windows
           | ^ file: /{4,}                      # so is file:////host/share
@@ -202,7 +205,7 @@ argument_rules:
     unless_always_allow: true
     when:
       "~^(is_(url|uri|remote)|(from|use|as)_url)$":
-        regex: "^(?!\\s*(false|0|no|off)?\\s*$)"
+        regex: "^(?!\\s*+(?:false|0|no|off)?+\\s*+$)"  # possessive: a long run of spaces is read once
 
   # The address cloud machines use to hand out their own credentials, in any
   # spelling we know of, in an address-, path- or command-like argument of any
@@ -214,7 +217,18 @@ argument_rules:
     when:
       "~(^|_)(urls?|uris?|href|link|endpoint|hosts?|hostname|address|addr|ip|server|origin|targets?|destination|paths?|files?|src|source|commands?|cmds?|cli|shell|scripts?|code|input|args|argv)(_|$)":
         read_as: path
-        regex: "169\\.254\\.\\d+\\.\\d+|a9fe:a9fe|0xa9fea9fe|\\b2852039166\\b|metadata\\.google\\.internal|metadata\\.azure\\.com|fd00:ec2::254|100\\.100\\.100\\.200|\\binstance-data\\b"
+        regex: |-
+          (?x)
+            169\.254\.\d+\.\d+
+          # The same address the other ways an address may be written: each part in octal
+          # or hex (0251.0376.0251.0376, 0xa9.0xfe.169.254), the last parts as one number
+          # (169.254.43518, 169.16689662), all of it as one number, and 。 for a dot.
+          | (?<![\w.]) (?:169|0+251|0x0*a9) [.。] (?:254|0+376|0x0*fe) [.。] (?:\d|0x[0-9a-f])
+          | (?<![\w.]) (?:169|0+251|0x0*a9) [.。] (?:16689662|0+77524776|0x0*fea9fe) \b
+          | \b (?:2852039166|0+25177524776|0x0*a9fea9fe) \b
+          | a9fe:a9fe | fd00:ec2::254
+          | metadata\.google\.internal | metadata\.azure\.com | \binstance-data\b
+          | 100\.100\.100\.200
 
   # --- SQL -------------------------------------------------------------------
   # Keywords are looked for in the SQL itself: string literals, quoted
@@ -230,7 +244,7 @@ argument_rules:
     when:
       "*":
         read_as: sql
-        regex: "\\b(drop|delete|alter|shutdown|kill)\\b|\\btruncate\\b(?!\\s*\\()"
+        regex: &sql_destructive "\\b(drop|delete|alter|shutdown|kill|purge)\\b|\\btruncate\\b(?!\\s*\\()"
 
   - name: sql-write
     action: hold
@@ -240,7 +254,27 @@ argument_rules:
     when:
       "*":
         read_as: sql
-        regex: "\\b(update|merge|upsert|create|grant|revoke|rename|copy|call|exec|execute|lock|vacuum|into|pragma|attach|detach|reindex|prepare|deallocate|discard|flush)\\b|\\bset\\s+(@|role\\b|session\\b|local\\b|global\\b|transaction\\b|password\\b|[\\w.]+\\s*(=|to\\b))|\\breset\\s+(role|session|all)\\b|\\bdo\\s*('|\\$|language\\b)|\\b(insert|replace)\\b(?!\\s*\\()|\\bload\\s+(data|xml)\\b|\\b(export|import|backup|restore)\\s+(database|log)\\b|\\brefresh\\s+materialized\\b"
+        regex: &sql_write |-
+          (?x)
+            \b(?:update|merge|upsert|create|grant|revoke|rename|copy|call|exec|execute|lock|vacuum|into
+                |pragma|attach|detach|reindex|prepare|deallocate|discard|flush
+                |undrop|flashback|unload|dbcc|reconfigure|install|uninstall|msck)\b
+          | \bset\s+(?:@|role\b|session\b|local\b|global\b|transaction\b|password\b|[\w.]+\s*(?:=|to\b))
+          | \breset\s+(?:role|session|all|master|slave|replica|query)\b
+          | \bdo\s*(?:'|\$|language\b)
+          | \b(?:insert|replace)\b(?!\s*\()
+          | \bload\s+(?:data|xml|extension)\b
+          | (?:^|;|\*/)\s*+load\s+['"\w]                    # LOAD 'library.so', LOAD httpfs
+          | \b(?:export|import|backup|restore)\s+(?:database|log)\b
+          | \bexport\s+data\b | \bimport\s+foreign\b       # to a bucket; tables from another server
+          | \brefresh\s+materialized\b
+          | \b(?:optimize|repair)\s+table\b
+          | \bcomment\s+on\b | \bsecurity\s+label\b | \breassign\s+owned\b
+          | \bchange\s+(?:master|replication)\b
+          | \bput\s+file: | \bremove\s+@ | \buse\s+(?:role|secondary)\b | \badd\s+jar\b
+          | \bexchange\s+(?:tables|partition)\b
+          | \bhandler\s+\w+\s+(?:open|read|close)\b
+          | \bsystem\s+(?:stop|start|flush|reload|restart|sync|drop|kill|shutdown)\b
 
   # More than one statement in a call: "SELECT 1; <anything>". The second one
   # may be a statement this file has never heard of.
@@ -252,7 +286,30 @@ argument_rules:
     when:
       "*":
         read_as: sql
-        regex: ";\\s*[^\\s;]"
+        regex: &sql_several ";\\s*[^\\s;]"
+
+  # The same three rules for an argument NAMED sql on a tool whose name says nothing
+  # about SQL: read_rows(sql), get_report(sqlQuery).
+  - name: sql-destructive-argument
+    action: hold
+    risk_level: CRITICAL
+    category: DATABASE
+    when:
+      "~(^|_)sql(_|$)": {read_as: sql, regex: *sql_destructive}
+
+  - name: sql-write-argument
+    action: hold
+    risk_level: HIGH
+    category: DATABASE
+    when:
+      "~(^|_)sql(_|$)": {read_as: sql, regex: *sql_write}
+
+  - name: sql-several-statements-argument
+    action: hold
+    risk_level: HIGH
+    category: DATABASE
+    when:
+      "~(^|_)sql(_|$)": {read_as: sql, regex: *sql_several}
 
   # Blanking strings must not hide SQL that the database runs FROM a string:
   # EXEC('drop table x'), query_to_xml('delete from x'), dblink(...). These two
