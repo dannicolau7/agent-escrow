@@ -70,7 +70,7 @@ With Docker Compose, mount the file and set the variable to the path inside the 
 ```
 
 - Your file **replaces** the shipped one completely. Rules you leave out (the secret-file, URL, SQL and shell argument rules, `always_hold`) are not applied. After an upgrade, compare your file with the new shipped file.
-- The file is read at startup. If it is missing, unreadable, not valid YAML, or has a mistake (an unknown section or key, a section that appears twice, a bad regex, an `allow` argument rule without `tools`, `default_action` other than `hold`, a list written as text or left empty such as `words: delete` or `always_hold:`), or is not a regular file, the proxy **refuses to start** and the error names the file and the rule. It never falls back to the shipped file. Check `docker compose logs proxy`.
+- The file is read at startup. If it is missing, unreadable, not valid YAML, or has a mistake (an unknown section or key, a section that appears twice, a bad regex, an `allow` argument rule without `tools`, `default_action` other than `hold`, a list written as text or left empty such as `words: delete`, `always_hold:` or `argument_rules:`), or is not a regular file, the proxy **refuses to start** and the error names the file and the rule. It never falls back to the shipped file. Check `docker compose logs proxy`.
 - A change to the file takes effect at the next restart (which rejects pending actions).
 - The path and SHA-256 of the policy in use are in the `server.started` audit entry, so you can show later which rules were in force.
 

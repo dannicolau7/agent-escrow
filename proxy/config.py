@@ -86,6 +86,10 @@ def _check_shape(policies: Any) -> dict[str, Any]:
             if not isinstance(policies[key], list):
                 raise PolicyError(f"{key} must be a list of tool names (write [] for none)")
             _list_of_names(policies[key], key)
+    if "argument_rules" in policies and not isinstance(policies["argument_rules"], list):
+        # `argument_rules:` with every rule under it commented out is no argument rules at
+        # all, where the shipped file has the secret-file, SQL and shell rules.
+        raise PolicyError("argument_rules must be a list of rules (write [] for none)")
     if "rules" in policies:
         rules = policies["rules"]
         if not isinstance(rules, dict):

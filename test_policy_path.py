@@ -100,6 +100,9 @@ BROKEN = [
     # Mistakes that used to load: the rule then matched nothing, or every call raised.
     ("always_hold:\n", "always_hold must be a list"),
     ("always_allow:\n", "always_allow must be a list"),
+    # Every rule under it commented out: no argument rules at all, and not a word about it.
+    ("always_hold: [deploy]\nargument_rules:\n", "argument_rules must be a list of rules"),
+    ("always_hold: [deploy]\nargument_rules: {name: a, action: hold}\n", "argument_rules must be a list of rules"),
     ("always_allow: [on]\n", "always_allow must be a list of names"),  # YAML reads `on` as true
     ("always_hold: [[deploy]]\n", "always_hold must be a list of names"),
     ("rules:\nalways_hold: [deploy]\n", "rules must be a mapping"),
@@ -141,6 +144,13 @@ def test_broken_policy_file_refuses_to_load(tmp_path, monkeypatch, text, message
     with pytest.raises(PolicyError, match=message) as err:
         load_policy()
     assert str(path) in str(err.value)  # the message says which file
+
+
+def test_no_argument_rules_is_allowed_when_it_is_written_out(tmp_path, monkeypatch):
+    # `argument_rules: []` is a choice; `argument_rules:` with nothing under it is in BROKEN.
+    _own(tmp_path, monkeypatch, "always_hold: [deploy]\nargument_rules: []\n")
+    assert config.load_policy()["argument_rules"] == []
+    assert classify_tool_call("read_file", {"path": ".env"})["action"] == "HOLD"  # no rules: held by default
 
 
 def test_missing_unreadable_or_wrong_kind_of_file_refuses_to_load(tmp_path, monkeypatch):
