@@ -79,6 +79,7 @@ See **[DEPLOY.md](DEPLOY.md)** for Docker Compose, HTTPS, Fly.io and the operati
 | `ESCROW_REJECTION_STYLE` | How a held call that will not run (rejected, or not reviewed in time) is reported in `wait` mode. `error` (default): a JSON-RPC error; most client libraries raise an exception. `tool_result`: a tool result marked `isError` with the reviewer's reason as text, so the model can read why and carry on. The call does not run either way |
 | `ESCROW_HEARTBEAT_SECONDS` | Wait mode: interval of progress heartbeats on streamed responses (default 15) |
 | `ESCROW_CORS_ORIGINS` | Comma-separated browser origins allowed to call the API (default: same origin; `localhost:3000` in dev) |
+| `ESCROW_POLICY_PATH` | Path to your own policy file. It **replaces** the shipped `proxy/policies.yaml` completely, so start from a copy of that file. Blank: the shipped file. If the named file is missing, unreadable or has any mistake in it, the proxy refuses to start; it never falls back to the shipped file. The path and SHA-256 of the file in use are written to the audit log at startup (`server.started`) |
 | `ESCROW_AUTO_APPROVE` | `verbs` (default): tools on `always_allow`, or whose name starts with a read verb, run without review. `listed`: only tools on `always_allow` do; everything else is held. Use `listed` in production |
 | `ESCROW_AUDIT_KEY` | Secret for the audit hash chain. Stops someone with database access rebuilding it, but the log can then only be checked by someone who holds the secret |
 | `ESCROW_AGENT_SIGNATURES` | `off` (default), `warn` or `required`: whether each agent must sign every request with its own key. See [Agent signatures](#agent-signatures) |
@@ -100,7 +101,7 @@ Send keys as `Authorization: Bearer <key>` or `X-Api-Key: <key>`. `?api_key=` is
 
 ## Risk classification
 
-Tool names are split into words (`get_user`, `get-user` and `getUser` all become `get user`). Rules in `proxy/policies.yaml`, highest precedence first:
+Tool names are split into words (`get_user`, `get-user` and `getUser` all become `get user`). Rules in `proxy/policies.yaml` (or the file named by `ESCROW_POLICY_PATH`), highest precedence first:
 
 1. `always_hold` / `always_allow` — exact tool names.
 2. **Read verb first** (`get`, `list`, `search`, `read`, `describe`) and no chaining word (`and`, `then`, `or`, …) → auto-approved, unless a destructive word appears (`get_user_delete` is held). Names that hand over secrets or a shell (`get_secret`, `list_api_keys`, `read_env`) and names with a state-changing word after the verb (`get_config_set`, `read_exec`) are held too. With `ESCROW_AUTO_APPROVE=listed` this step is skipped: only `always_allow` runs without review, because a name is not proof of what a tool does.
@@ -130,15 +131,41 @@ argument_rules:
       amount: {gt: 50}
 ```
 
-- **Conditions** are keyed by argument path (`query`, `options.force`, `items.0.id`) or `"*"` (any key or value anywhere; hold rules only). Operators: `regex`, `not_regex`, `equals`, `in`, `gt`, `gte`, `lt`, `lte`, `exists`. String comparisons ignore case and surrounding spaces.
+- **Conditions** are keyed by argument path (`query`, `options.force`, `items.0.id`), by `"*"` (any key or value anywhere; hold rules only), or by `"~regex"` (every value under an argument whose *name* matches, at any depth, inside lists and nested objects; hold rules only). Names are matched in snake_case, so `"~(^|_)path(_|$)"` covers `path`, `repo_path`, `filePath` and `paths: [...]`. Operators: `regex`, `not_regex`, `equals`, `in`, `gt`, `gte`, `lt`, `lte`, `exists`. String comparisons ignore case and surrounding spaces. Regexes ignore case; start one with `(?x)` to spread it over lines with comments, or with `(?s)` to let `.` cross line breaks.
+- **`read_as`** (beside `regex` / `not_regex`) says what the text is, so a rule is not fooled by how it is written. `read_as: path` tries the regex on every way the same path can be spelled: percent-encoding (repeated), backslashes, `./` and `../`, doubled slashes, trailing dots and spaces, Unicode look-alikes, tabs and newlines. A hold rule matches if any spelling matches; an allow rule needs every spelling to pass. `read_as: sql` blanks string literals, quoted identifiers and comments first, so `WHERE note = 'please delete'` is not a `DELETE`. It only does so when every database would read the quotes the same way: a backslash, backtick, `$tag$`, `[`, `#`, `//`, triple quotes, a prefixed literal such as `E'..'`, a nested or `/*!` comment, a non-ASCII character or anything left unclosed means nothing is blanked and every word counts.
+- A `"*"` or `"~regex"` condition also reads a list of words as one line, and `"~regex"` reads all the matching arguments as one line, so `command: "rm", args: ["-rf", "/"]` is seen as `rm -rf /`.
+- **`unless_always_allow: true`** (hold rules only) skips the rule for tools on `always_allow`. Use it for a rule about what a kind of tool is for (a fetch tool takes URLs), not for a danger in one call.
 - **`hold` rules** hold the call and can only *raise* its risk. They beat `always_allow` and `allow` rules. If the argument is present but can't be checked (sent as `"75"`, `[75]`, `"nan"`, a huge string…), the rule still holds, so an agent can't dodge it with odd types.
 - **`allow` rules** auto-approve only when every argument is present with the expected type, and never override `always_hold`. They must name their tools. Because an allow rule vouches for the whole call, it is strict: exact `tools` only (no `tool_pattern`), numbers must be real numbers and not text such as `"49"`, `lt`/`lte` needs a lower bound so `-5000` cannot pass, and any argument without a condition must be listed in `other_args` or the rule does not match.
 - A missing argument matches neither, except `exists: false`.
 - The rule that decided is shown in the audit log (`detail.rule`).
 - Regexes run on text the agent controls (up to 100,000 characters per value). Avoid patterns that backtrack badly, such as `[^;]*;?\s*\Z` or an unbounded `.*` between two words; use bounded repeats like `{0,500}`. `test_argument_rules.py` times the shipped rules against hostile input.
-- A mistake in the file (unknown key or operator, bad regex, an allow rule without tools) **stops the proxy from starting**, rather than silently skipping the rule.
+- A mistake in the file (unknown section, key or operator, a section that appears twice, bad regex, an allow rule without tools, `default_action` other than `hold`) **stops the proxy from starting**, rather than silently skipping the rule. So does a missing or unreadable file.
 
-Shipped rules hold destructive SQL (`DROP`, `DELETE`, … → CRITICAL; `INSERT`, `UPDATE`, … → HIGH) on SQL/query/database tools, and destructive shell commands (`rm -rf`, `curl … | sh`, `mkfs`, `shutdown`, …) on shell/command tools. Commented examples cover auto-approving read-only SQL and refunds under $50. A regex can't prove SQL is harmless, so pair a SELECT allow rule with a read-only database user.
+#### Shipped argument rules
+
+| Rule | Holds | Risk |
+|---|---|---|
+| `secret-file` | A path-, key- or URI-like argument of **any** tool that names a secret: `.env` (also `.env.local`, `prod.env`, `.envrc`), `id_rsa` / `id_ed25519`, anything in `.ssh/` `.aws/` `.azure/` `.gnupg/`, `.kube/config`, `.docker/config.json`, `.git/config`, `.npmrc`, `.netrc`, `.pgpass`, `.git-credentials`, `*.pem`, `*.key`, `*.tfstate`, `/etc/shadow`, `/proc/N/environ`, `/run/secrets/`, `secrets.yaml` | HIGH / SENSITIVE |
+| `secret-file-in-command` | The same files named in a command, script or code argument (`cat ~/.ssh/id_rsa`) | HIGH / SENSITIVE |
+| `secret-resource` | `kubectl_get(resourceType: "secrets")` and the like | HIGH / SENSITIVE |
+| `url-in-path-argument`, `url-flag-on-read` | A URL (`http`, `https`, `ftp`, any other scheme with a host, `\\host\share`) in an argument meant for a local path, or `isUrl: true`. Skipped for tools on `always_allow` | MEDIUM / COMMUNICATION |
+| `cloud-metadata-address` | `169.254.169.254`, `metadata.google.internal` and other spellings, in an address-, path- or command-like argument | HIGH / SENSITIVE |
+| `sql-destructive` | `DROP`, `DELETE`, `TRUNCATE`, `ALTER`, … on SQL/query/database/table tools | CRITICAL / DATABASE |
+| `sql-write`, `sql-several-statements`, `sql-statement-in-text`, `sql-function-with-side-effects` | `INSERT`, `UPDATE`, `CREATE`, `PRAGMA`, `ATTACH`, `REINDEX`, `SET ROLE`, …; more than one statement; a whole statement inside a string (`EXEC('drop table x')`); functions that run SQL, touch files or reach other machines (`load_extension`, `pg_read_file`, `dblink`) | HIGH / DATABASE |
+| `shell-destructive`, `shell-destructive-argument` | `rm -rf`, `… | sh`, `mkfs`, `dd of=`, `find -delete`, `git clean -f`, a reverse shell: on shell-named tools, and in a command / script / code / input argument of **any** tool (`start_process`, `call_aws`, `kubectl_generic`) | CRITICAL / SYSTEM |
+| `shell-power-off`, `shell-power-off-argument` | `shutdown`, `reboot`, `halt`, `poweroff` on shell-named tools or in a command argument | CRITICAL / SYSTEM |
+| `command-destructive-word` | A command argument containing `delete`, `terminate`, `destroy`, `--force`, `reset`, … (`kubectl delete`, `aws ec2 terminate-instances`) | HIGH / SYSTEM |
+
+What these choices mean in practice:
+
+- **Not held as secrets:** `.env.example`, `.env.sample`, `.env.template`, `.env.dist` (committed on purpose, no real values); `*.pub` (the public half of a key); `environment.md`, `docs/pem.md`, `src/env.ts`, a column called `pem`. `.envrc` **is** held: direnv files usually export secrets.
+- **Why a URL is MEDIUM:** a "read" tool that takes a file path or a URL (desktop-commander `read_file`) sends a request to an address the agent chose, and the address can carry data out. That is the same kind of act as a `send_*` or `post_*` tool, which the name rules hold as MEDIUM / COMMUNICATION. Most such fetches are a documentation page; HIGH on each one would teach reviewers to click through. The cloud metadata address is the exception and is HIGH. An argument *named* `url` is not covered: that tool is a URL tool by design, and whether it runs unreviewed is decided by its name, `always_allow` or `ESCROW_AUTO_APPROVE=listed`.
+- **Why `command-destructive-word` is HIGH, not CRITICAL:** a word in free command text is weaker evidence than a tool named `delete_x` (`grep -r delete src/` is harmless). CRITICAL is kept for syntax that is hard to mistake.
+- **Still held although harmless** (the price of failing closed): a SQL keyword in another argument of a SQL tool (`read_query(query: "SELECT 1", note: "drop")`); a keyword in a string when the quoting is unusual (backticks, backslashes, non-ASCII text); a whole statement quoted in a string (`WHERE q = 'delete from x'`); `rm -rf` mentioned in an `input` or `code` argument.
+- **Not caught:** a regex cannot follow a symlink, expand a wildcard (`cat .e*`), know every function that runs SQL from a string, or see a secret table (`SELECT * FROM secrets`: add a rule for your table names, there is a commented example). `resources/read` is passed through and does not go through argument rules at all. So also restrict the upstream server (allowed directories, a read-only database user), and prefer `ESCROW_AUTO_APPROVE=listed`.
+
+Commented examples in the file cover auto-approving read-only SQL, sensitive table names and refunds under $50. A regex can't prove SQL is harmless, so pair a SELECT allow rule with a read-only database user.
 
 ## API reference
 

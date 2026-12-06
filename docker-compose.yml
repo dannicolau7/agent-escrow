@@ -13,8 +13,12 @@ services:
       - "${ESCROW_BIND:-127.0.0.1}:4000:4000"
     volumes:
       - escrow-data:/data
+      # Your own policy file (see DEPLOY.md "Policies"); set ESCROW_POLICY_PATH=/config/policies.yaml
+      # - ./policies.yaml:/config/policies.yaml:ro
     environment:
       - ESCROW_MODE=${ESCROW_MODE:-production}
+      # Blank = the policy shipped in the image. A missing or broken file stops the proxy.
+      - ESCROW_POLICY_PATH=${ESCROW_POLICY_PATH:-}
       # Named keys: pipe-separated label:role:key triples (roles: agent, viewer, approver, admin)
       - ESCROW_KEYS=${ESCROW_KEYS:-}
       - ESCROW_API_KEY=${ESCROW_API_KEY:-}

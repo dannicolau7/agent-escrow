@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import agent_identity, db, logs, settings
 from .auth import api_key_middleware, require_agent
-from .config import classify_tool_call, load_policy
+from .config import classify_tool_call, load_policy, policy_source
 from .events import broadcast
 from .forwarder import forward_full
 from .logs import log
@@ -58,10 +58,24 @@ async def lifespan(app: FastAPI):
     stale = db.reject_stale_pending("Server restarted; action could not be held.")
     for action_id in stale:
         broadcast("action_resolved", {"action_id": action_id, "status": "REJECTED"})
-    db.insert_audit_log("server.started", detail={"stale_purged": len(stale), "mode": settings.mode()})
+    policy = policy_source()
+    db.insert_audit_log(
+        "server.started",
+        detail={
+            "stale_purged": len(stale),
+            "mode": settings.mode(),
+            "policy_path": policy.get("path"),
+            "policy_sha256": policy.get("sha256"),
+        },
+    )
     log.info(
         "server.started",
-        extra={"mode": settings.mode(), "stale_purged": len(stale), "hold_mode": settings.hold_mode()},
+        extra={
+            "mode": settings.mode(),
+            "stale_purged": len(stale),
+            "hold_mode": settings.hold_mode(),
+            "policy_path": policy.get("path"),
+        },
     )
     sweeper = asyncio.create_task(_sweep_expired_holds())
     yield

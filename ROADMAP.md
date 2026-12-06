@@ -1,6 +1,6 @@
 # AgentEscrow — Roadmap & Tracking
 
-_Last updated: 2026-12-05 (a rejection can come back as a tool result)_
+_Last updated: 2026-12-06 (argument rules for secrets, URLs, SQL and commands; `ESCROW_POLICY_PATH`)_
 
 ## Now
 
@@ -10,6 +10,18 @@ _Last updated: 2026-12-05 (a rejection can come back as a tool result)_
 - [ ] **Sync the VS Code agent:** have it pull `main` and run `make install` before building anything else. That's how it picks up `AGENTS.md`.
 - [ ] **Protect `main` on GitHub** (repo settings): require a PR with passing CI. Only the repo owner can do this.
 - [ ] **Replace the old Docker stack** still running pre-fix code on ports 4000/3000/9090: `docker compose down`, then `docker compose up -d --build` with a filled-in `.env`.
+
+## Done the week of 2026-11-30
+
+- **Argument rules tried against 1,492 tools from 48 public MCP servers, and fixed** (branch `fix/argument-rules-secrets-sql-shell`):
+  - Reading a secret file is held whatever the tool is called (`read_file(".env")`, `get_file_contents(".npmrc")`, `git_show("HEAD:.env")`), with spellings that try to dodge it (case, `../`, backslashes, URL encoding, `file://`, lists and nested objects).
+  - A URL in a path argument of a read tool is held (desktop-commander `read_file` fetches any URL), unless the tool is on `always_allow`. The cloud metadata address is HIGH.
+  - `rm -rf /` is CRITICAL through any tool with a command, script, code or input argument (`start_process`, `call_aws`, `kubectl_generic`), also when sent in pieces (`command: "rm", args: ["-rf", "/"]`). Destructive words in a command (`kubectl delete`) are HIGH.
+  - SQL rules read the SQL, not the strings in it: `WHERE note = 'please delete'`, `replace(name, …)` and `ORDER BY "update"` are no longer held. `PRAGMA`, `ATTACH`, `REINDEX`, `SET ROLE`, several statements in one call, and everything on `create_table` are HIGH. Checked against a real SQLite: whatever it runs is still seen.
+  - `ESCROW_POLICY_PATH` names your own policy file. A missing or broken file, an unknown section, or a section that appears twice refuses to start.
+- [ ] **`resources/read` does not go through argument rules.** `resources/read file:///app/.env` is passed through (audited, not held). Either apply the hold rules to its `uri` and refuse a match, or offer a setting that routes it through escrow.
+- [ ] **Executors are still MEDIUM by name.** `start_process("ls")` and `browser_run_code_unsafe` show the same level as adding a comment; only their dangerous arguments are raised. Needs the name rules (separate branch).
+- [ ] **A SQL keyword in an unrelated argument of a SQL tool is still held** (`read_query(query: "SELECT 1", note: "drop")`), and a generic SQL read tool can read any table. Operators need a rule for their own table names (commented example in the policy file).
 
 ## Done the week of 2026-11-09
 
@@ -33,7 +45,7 @@ _Last updated: 2026-12-05 (a rejection can come back as a tool result)_
   - **What support would need:** (1) allow `server/discover`, which is read-only; (2) send `Mcp-Method` and `Mcp-Name` upstream, since the forwarder passes only the session and version headers today (inferred from the code, not tested); (3) **write `Mcp-Name` from the body the proxy classified, never copy the agent's header**. Otherwise a call could say `get_user` in the body and `delete_user` in the header.
   - **Open design question:** with no sessions, decide how `wait` and `async` hold modes should behave, and whether `escrow_get_result` still identifies the submitting agent well enough.
 - [ ] **Older-mode requests the proxy refuses.** Only `POST /mcp` exists. The client's `DELETE /mcp` (close session) gets 405, so sessions are not closed upstream; and its `GET /mcp` (a channel for server-initiated messages) is not supported either. Harmless in the test. Forward the close, and decide whether server-initiated messages should pass at all.
-- [ ] **Regex cost.** Argument-rule patterns run on agent-supplied text up to 100,000 characters. A slow pattern could stall the single instance. Measure, and add a time or length guard.
+- [ ] **Regex cost.** Argument-rule patterns run on agent-supplied text up to 100,000 characters. A slow pattern could stall the single instance. Measure, and add a time or length guard. _(Measured on 2026-12-06: the shipped rules take up to about 0.2 s on two hostile 100,000-character arguments; `test_shipped_argument_rules.py` keeps a limit on it. No guard yet.)_
 - [ ] **Independent security review** before a customer relies on it. The checks so far were targeted probing, not a penetration test.
 
 ## Done the week of 2026-11-23
@@ -60,7 +72,7 @@ So far everything is verified only by tests and a fake MCP server. Put the proxy
 
 - [x] **Client timeouts** _(fixed in PR #4: `ESCROW_HOLD_MODE=wait` sends progress heartbeats, `async` answers "held, check back" plus the `escrow_get_result` tool; a live 70 s review passed in both modes. Still to try with Claude Desktop / Claude Code)_.
 - [ ] **stdio servers.** Most popular MCP servers only speak stdio. Confirm an HTTP bridge (`mcp-proxy` / `supergateway`) works smoothly in front of the upstream (the client side is item 4 below).
-- [ ] **Risk levels.** Check that the classifier's choices feel right on real tool names; tune `proxy/policies.yaml`.
+- [ ] **Risk levels.** Check that the classifier's choices feel right on real tool names; tune `proxy/policies.yaml`. _(Argument rules done on 2026-12-06 against 48 public servers, see above. Tool-name rules still to do.)_
 
 ## Build order: gaps found on 2026-11-08 (work top to bottom, one PR each)
 

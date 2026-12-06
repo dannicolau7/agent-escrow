@@ -31,7 +31,7 @@ fly launch --no-deploy                     # uses the Dockerfile
 fly volumes create escrow_data --size 1
 fly secrets set ESCROW_KEYS='…' MCP_UPSTREAM_URL='…' MCP_UPSTREAM_TOKEN='…' ESCROW_AUDIT_KEY='…'
 # Recommended: ESCROW_AUTO_APPROVE=listed, with the upstream's read-only tools added to
-# always_allow in proxy/policies.yaml. The default trusts tool names to mean what they say.
+# always_allow in your policy file (ESCROW_POLICY_PATH). The default trusts tool names to mean what they say.
 # Optional signed audit checkpoints and approval receipts: mount an Ed25519 key as a file and
 # set ESCROW_AUDIT_SIGNING_KEY to its path (see "Signed checkpoints" and "Approval receipts"
 # in README.md).
@@ -53,7 +53,28 @@ The upstream must speak MCP over Streamable HTTP. Servers that only support stdi
 
 ## Policies
 
-Rules live in `proxy/policies.yaml` and are baked into the image. To change them, edit the file and rebuild (`docker compose up -d --build`), or mount your own file over `/app/proxy/policies.yaml`. Policies are read at startup: an invalid file (unknown key or operator, bad regex, an `allow` argument rule without `tools`) makes the proxy refuse to start, and the error names the rule. See README → "Argument rules".
+The shipped rules are in `proxy/policies.yaml`, baked into the image. To use your own, copy that file, edit the copy, and point `ESCROW_POLICY_PATH` at it:
+
+```bash
+cp proxy/policies.yaml /etc/escrow/policies.yaml      # start from the shipped rules, not from an empty file
+ESCROW_POLICY_PATH=/etc/escrow/policies.yaml           # in .env, or in the service's environment
+```
+
+With Docker Compose, mount the file and set the variable to the path inside the container:
+
+```yaml
+    volumes:
+      - ./policies.yaml:/config/policies.yaml:ro
+    environment:
+      - ESCROW_POLICY_PATH=/config/policies.yaml
+```
+
+- Your file **replaces** the shipped one completely. Rules you leave out (the secret-file, URL, SQL and shell argument rules, `always_hold`) are not applied. After an upgrade, compare your file with the new shipped file.
+- The file is read at startup. If it is missing, unreadable, not valid YAML, or has a mistake (an unknown section or key, a section that appears twice, a bad regex, an `allow` argument rule without `tools`, `default_action` other than `hold`), the proxy **refuses to start** and the error names the file and the rule. It never falls back to the shipped file. Check `docker compose logs proxy`.
+- A change to the file takes effect at the next restart (which rejects pending actions).
+- The path and SHA-256 of the policy in use are in the `server.started` audit entry, so you can show later which rules were in force.
+
+See README → "Argument rules" for the rule format and what the shipped rules hold.
 
 ## Operational limits — read before going to production
 

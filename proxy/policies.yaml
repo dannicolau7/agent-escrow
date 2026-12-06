@@ -69,39 +69,294 @@ rules:
 #
 #   tools: [exact_names]  and/or  tool_pattern: "regex on the tool name"
 #   when:  {argument.path: {operator: value}, ...}  — all must match.
-#          "*" = any key or value anywhere in the arguments (hold rules only).
+#          "*"      = any key or value anywhere in the arguments (hold rules only).
+#          "~regex" = every value under an argument whose NAME matches, at any
+#                     depth, lists and nested objects included (hold rules only).
+#                     Names are matched in snake_case: filePath → file_path.
 #   operators: regex, not_regex, equals, in, gt, gte, lt, lte, exists
-#   String comparisons ignore case and surrounding spaces.
+#   read_as: path | sql  (beside regex / not_regex) — what the text is:
+#          path  try the regex on every way the same path can be spelled
+#                (percent-encoding, backslashes, ./ and ../, trailing dots).
+#          sql   blank string literals, quoted identifiers and comments first.
+#                If the quoting could be read two ways, nothing is blanked.
+#   unless_always_allow: true  (hold rules only) — skip tools on always_allow.
+#   String comparisons ignore case and surrounding spaces. Regexes ignore case;
+#   start one with (?x) to spread it over lines with comments.
+#
+# A file named by ESCROW_POLICY_PATH replaces this one completely, these rules
+# included. Start from a copy of this file, not from an empty one.
 # ---------------------------------------------------------------------------
 argument_rules:
+  # --- Secrets named in an argument ----------------------------------------
+  # read_file(".env") has a harmless name; the secret is in the path. This rule
+  # looks at path-, key- and URI-like arguments of EVERY tool, wherever they
+  # sit (paths: [...], files: [{path: ...}]), and at arguments that often carry
+  # a path under another name (name, pattern, and git's revision: "HEAD:.env").
+  #
+  # Held:      .env  .env.local  prod.env  .envs/  .envrc (direnv files export
+  #            secrets, so .envrc is treated like .env)
+  #            id_rsa  id_ed25519  anything in .ssh/ .aws/ .azure/ .gnupg/
+  #            .kube/config  .docker/config.json  .git/config  .npmrc  .netrc
+  #            .pypirc  .pgpass  .git-credentials  *.pem  *.key  *.p12  *.tfstate
+  #            /etc/shadow  /proc/N/environ  /run/secrets/  secrets.yaml
+  # Not held:  .env.example / .sample / .template / .dist (kept in the
+  #            repository on purpose, no real values); *.pub (the public half);
+  #            environment.md, docs/pem.md, src/env.ts (a word, not the file).
+  # A regex cannot follow a symlink or a wildcard (".e*"), and resources/read
+  # does not pass through argument rules: restrict the upstream server's
+  # allowed directories as well.
+  - name: secret-file
+    action: hold
+    risk_level: HIGH
+    category: SENSITIVE
+    when:
+      "~(^|_)(paths?|files?|filenames?|filepaths?|dir|dirs|directory|directories|folders?|uris?|urls?|keys?|prefix|src|sources?|dst|dest|destinations?|targets?|location|cwd|root|href|link|attachments?|documents?|names?|revision|rev|ref|pathspec|pattern|glob|include)(_|$)":
+        read_as: path
+        regex: |-
+          (?x)
+            \.env(?:rc|s)?(?![a-z0-9]) (?! \.(?:example|sample|template|dist)$ )
+          | (?<![a-z0-9]) id_(?:rsa|dsa|ecdsa|ed25519) (?! [\w.-]*\.pub$ )
+          | (?:^|/)\.ssh(?:/|$) (?! [\w.-]+\.pub$ )
+          | (?:^|/)\.(?:aws|azure|gnupg)(?:/|$)
+          | (?:^|/)\.config/(?:gcloud|gh|op|rclone)(?:/|$)
+          | (?:^|/)\.kube/config
+          | (?:^|/)\.docker/config\.json
+          | (?:^|/)\.git/config
+          | (?:^|/)[._](?:netrc|npmrc|yarnrc|pypirc|pgpass|git-credentials|my\.cnf|htpasswd|vault-token|terraformrc|s3cfg|dockercfg)(?![a-z0-9_-])
+          | \.(?:pem|key|p12|pfx|jks|keystore|ppk|kdbx|ovpn|tfstate|tfvars)(?![a-z0-9_-])
+          | (?:^|/)etc/(?:shadow|gshadow|sudoers)
+          | (?:^|/)proc/[^/]+/environ
+          | (?:^|/)run/secrets(?:/|$)
+          | (?:^|/)(?:kubeconfig|authorized_keys|wallet\.dat)(?![a-z0-9_-])
+          | (?:^|/)\.?(?:secrets?|credentials?)(?:\.(?!(?:md|mdx|rst|adoc|html?)$)[a-z0-9]+)?$
+
+  # The same files named inside a command or a script ("cat ~/.ssh/id_rsa").
+  # Those tools are held by name already; this tells the reviewer why to look.
+  - name: secret-file-in-command
+    action: hold
+    risk_level: HIGH
+    category: SENSITIVE
+    when:
+      "~(^|_)(commands?|cmds?|cli|shell|bash|sh|scripts?|code|input|stdin|args|argv|exec|run)(_|$)":
+        regex: |-
+          (?x)
+            (?:^|[\s'"=:<>|;&(,@/\\]) \.env(?:rc|s)?(?![a-z0-9])
+                (?! \.(?:example|sample|template|dist)(?:$|[\s'";|&)]) )
+          | (?<![a-z0-9]) id_(?:rsa|dsa|ecdsa|ed25519) (?! [\w.-]*\.pub(?:$|[\s'";|&)]) )
+          | (?:^|[\s'"=:<>|;&(,@/\\]) \.ssh[/\\] (?! [\w.-]+\.pub(?:$|[\s'";|&)]) )
+          | (?:^|[\s'"=:<>|;&(,@/\\]) \.(?:aws|azure|gnupg)[/\\]
+          | \.kube[/\\]config | \.docker[/\\]config\.json
+          | (?:^|[\s'"=:<>|;&(,@/\\]) \.(?:netrc|npmrc|pypirc|pgpass|git-credentials|vault-token)(?![a-z0-9_-])
+          | \.(?:pem|p12|pfx|ppk|kdbx)(?![a-z0-9_-])
+          | [/\\]etc[/\\](?:shadow|gshadow|sudoers)
+          | [/\\]proc[/\\][^/\\\s]+[/\\]environ
+          | run[/\\]secrets[/\\]
+          | \bprintenv\b
+
+  # "Give me the secrets" as a kind of thing: kubectl_get(resourceType: secrets).
+  - name: secret-resource
+    action: hold
+    risk_level: HIGH
+    category: SENSITIVE
+    when:
+      "~(^|_)(resource|resources|kind|type|object)(_types?|_kinds?|_names?)?$":
+        regex: "^\\s*(sealed|external)?secrets?(\\s*$|[./,\\s])"
+
+  # --- A "read" that goes out to the network --------------------------------
+  # Some read tools take a file path OR a URL (desktop-commander read_file).
+  # Given a URL they send a request to an address the agent chose, and the
+  # address can carry data out (https://collector.example/?d=...). So a URL in
+  # an argument that is meant for a local path is held, on any tool.
+  #
+  # MEDIUM / COMMUNICATION: the same as send_* and post_* tools, which also
+  # put agent-chosen text in front of an outside party. Most such fetches are a
+  # documentation page; HIGH on every one would teach reviewers to click
+  # through. The reviewer sees the full URL.
+  #
+  # Arguments NAMED url or uri are not covered: a tool with a `url` argument is
+  # a URL tool by design, and whether it may run unreviewed is a decision about
+  # the tool (its name, always_allow, ESCROW_AUTO_APPROVE=listed).
+  #
+  # unless_always_allow: if you list a tool in always_allow you have decided it
+  # may fetch. The secret-file and metadata rules still apply to it.
+  - name: url-in-path-argument
+    action: hold
+    risk_level: MEDIUM
+    category: COMMUNICATION
+    unless_always_allow: true
+    when:
+      "~(^|_)(paths?|files?|filenames?|filepaths?|dir|dirs|directory|directories|folders?|src|source)(_|$)":
+        read_as: path
+        regex: |-
+          (?x)
+            ^ (?:https?|ftps?|wss?) :          # also http:/host and http:host, which URL parsers accept
+          | ^ (?!file:) [a-z][a-z0-9+.-]* ://  # any other scheme with a host: sftp, smb, s3, ...
+          | ^ file: // (?! / | localhost/ )    # file://host/share is a network path on Windows
+          | ^ file: /{4,}                      # so is file:////host/share
+          | ^ //                               # //host/share, and \\host\share once slashes are turned
+
+  - name: url-flag-on-read
+    action: hold
+    risk_level: MEDIUM
+    category: COMMUNICATION
+    unless_always_allow: true
+    when:
+      "~^(is_(url|uri|remote)|(from|use|as)_url)$":
+        regex: "^(?!\\s*(false|0|no|off)?\\s*$)"
+
+  # The address cloud machines use to hand out their own credentials, in any
+  # spelling we know of, in an address-, path- or command-like argument of any
+  # tool. (Not "*": one long file body would then be held under this name.)
+  - name: cloud-metadata-address
+    action: hold
+    risk_level: HIGH
+    category: SENSITIVE
+    when:
+      "~(^|_)(urls?|uris?|href|link|endpoint|hosts?|hostname|address|addr|ip|server|origin|targets?|destination|paths?|files?|src|source|commands?|cmds?|cli|shell|scripts?|code|input|args|argv)(_|$)":
+        read_as: path
+        regex: "169\\.254\\.\\d+\\.\\d+|a9fe:a9fe|0xa9fea9fe|\\b2852039166\\b|metadata\\.google\\.internal|metadata\\.azure\\.com|fd00:ec2::254|100\\.100\\.100\\.200|\\binstance-data\\b"
+
+  # --- SQL -------------------------------------------------------------------
+  # Keywords are looked for in the SQL itself: string literals, quoted
+  # identifiers and comments are blanked first (read_as: sql), so
+  # WHERE note = 'please delete my address' and ORDER BY "update" are reads.
+  # insert / replace / truncate followed by "(" are functions, not statements.
+  # When the quoting is unusual nothing is blanked and every word counts.
   - name: sql-destructive
     action: hold
     risk_level: CRITICAL
     category: DATABASE
-    tool_pattern: "sql|query|database|postgres|mysql|sqlite|(^|[_.-])db([_.-]|$)"
+    tool_pattern: &sql_tools "sql|query|queries|database|postgres|mysql|maria|sqlite|duckdb|clickhouse|snowflake|bigquery|redshift|athena|(^|[_.-])db([_.-]|$)|(^|[_.-])tables?([_.-]|$)"
     when:
-      "*": {regex: "\\b(drop|truncate|delete|alter)\\b"}
+      "*":
+        read_as: sql
+        regex: "\\b(drop|delete|alter|shutdown|kill)\\b|\\btruncate\\b(?!\\s*\\()"
 
   - name: sql-write
     action: hold
     risk_level: HIGH
     category: DATABASE
-    tool_pattern: "sql|query|database|postgres|mysql|sqlite|(^|[_.-])db([_.-]|$)"
+    tool_pattern: *sql_tools
     when:
-      "*": {regex: "\\b(insert|update|merge|upsert|replace|create|grant|revoke|rename|copy|call|exec|execute|lock|vacuum|into)\\b"}
+      "*":
+        read_as: sql
+        regex: "\\b(update|merge|upsert|create|grant|revoke|rename|copy|call|exec|execute|lock|vacuum|into|pragma|attach|detach|reindex|prepare|deallocate|discard|flush)\\b|\\bset\\s+(@|role\\b|session\\b|local\\b|global\\b|transaction\\b|password\\b|[\\w.]+\\s*(=|to\\b))|\\breset\\s+(role|session|all)\\b|\\bdo\\s*('|\\$|language\\b)|\\b(insert|replace)\\b(?!\\s*\\()|\\bload\\s+(data|xml)\\b|\\b(export|import|backup|restore)\\s+(database|log)\\b|\\brefresh\\s+materialized\\b"
 
+  # More than one statement in a call: "SELECT 1; <anything>". The second one
+  # may be a statement this file has never heard of.
+  - name: sql-several-statements
+    action: hold
+    risk_level: HIGH
+    category: DATABASE
+    tool_pattern: *sql_tools
+    when:
+      "*":
+        read_as: sql
+        regex: ";\\s*[^\\s;]"
+
+  # Blanking strings must not hide SQL that the database runs FROM a string:
+  # EXEC('drop table x'), query_to_xml('delete from x'), dblink(...). These two
+  # rules read the text exactly as sent. The first holds a whole statement
+  # wherever it appears; the second holds functions that run SQL, read or write
+  # files, or reach other machines (quoting the name does not hide it).
+  - name: sql-statement-in-text
+    action: hold
+    risk_level: HIGH
+    category: DATABASE
+    tool_pattern: *sql_tools
+    when:
+      "*":
+        regex: |-
+          (?x)
+            \b(?:drop|truncate|alter|create) (?:\s|/\*[^*]*\*/)+
+                (?:table|database|schema|index|view|user|role|function|procedure|trigger|extension|sequence|type|materialized|temp|temporary|unique|or)\b
+          | \bdelete (?:\s|/\*[^*]*\*/)+ from\b
+          | \binsert (?:\s|/\*[^*]*\*/)+ (?:into|or|ignore)\b
+          | \breplace (?:\s|/\*[^*]*\*/)+ into\b
+          | \bupdate (?:\s|/\*[^*]*\*/)+ [^\s;]{1,200} (?:\s|/\*[^*]*\*/)+ set\b
+
+  - name: sql-function-with-side-effects
+    action: hold
+    risk_level: HIGH
+    category: DATABASE
+    tool_pattern: *sql_tools
+    when:
+      "*": {regex: "\\b(pg_read_\\w+|pg_ls_\\w+|pg_stat_file|pg_sleep\\w*|pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_rotate_logfile|lo_(import|export|unlink|put|from_bytea|creat|create|open|write)|dblink\\w*|query_to_xml\\w*|cursor_to_xml\\w*|load_file|load_extension|writefile|readfile|sys_exec|sys_eval|xp_\\w+|sp_\\w+|openrowset|openquery|opendatasource|fts3_tokenizer|read_(csv|parquet|json|text|blob)\\w*)\\b|\\bwaitfor\\s+delay\\b"}
+
+  # --- Commands ----------------------------------------------------------------
+  # A command that destroys things is CRITICAL whatever the tool is called. The
+  # first rule covers tools that look like a shell by name (every argument);
+  # the second covers any tool with a command-, script-, code- or input-like
+  # argument: start_process(command), interact_with_process(input),
+  # call_aws(cli_command), kubectl_generic(command, args).
   - name: shell-destructive
     action: hold
     risk_level: CRITICAL
     category: SYSTEM
     tool_pattern: "shell|command|bash|terminal|exec|cmd|ssh"
     when:
-      "*": {regex: "\\brm\\s+-\\w*[rf]|\\bmkfs|\\bdd\\s+if=|\\b(shutdown|reboot|halt)\\b|\\bchmod\\s+-R\\b|>\\s*/dev/(sd|nvme|disk)|\\b(curl|wget)\\b[^|\\n]{0,500}\\|\\s*(ba|z)?sh\\b|:\\(\\)\\s*\\{"}
+      "*":
+        regex: &shell_destructive |-
+          (?x)
+            \brm\s(?:[^|;&\n]{0,80}\s)?-(?:\w*[rf]\w*|-recursive|-force|-no-preserve-root)(?![\w-])
+          | \bmkfs | \b(?:wipefs|shred)\s+[-/]
+          | \bdd\s+(?:if|of)=
+          | \bch(?:mod|own)\s+(?:-R\b|--recursive)
+          | >\s*/dev/(?:sd|nvme|disk|hd|vd|mmcblk)
+          | \|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b                 # anything piped into a shell
+          | \b(?:curl|wget)\b[^|\n]{0,300}\|\s*(?:sudo\s+)?(?:python\d?|perl|ruby|node|php)\b
+          | :\(\)\s*\{                                          # fork bomb
+          | \bfind\s[^|;&\n]{0,200}\s-delete\b
+          | \bgit\s+clean\s[^|;&\n]{0,40}-\w*f
+          | \b(?:del|erase|rd|rmdir)\s+(?:/\w\s+){0,3}/[sq]\b   # Windows: del /s /q, rd /s
+          | \bremove-item\b[^|;\n]{0,200}-(?:recurse|force)\b   # PowerShell
+          | \bkill(?:all)?\s+-(?:9|kill)\s+-1\b
+          | /dev/tcp/                                           # reverse shell
+
+  - name: shell-destructive-argument
+    action: hold
+    risk_level: CRITICAL
+    category: SYSTEM
+    when:
+      "~(^|_)(commands?|cmds?|cli|shell|bash|sh|scripts?|code|input|stdin|args|argv|exec|run)(_|$)":
+        regex: *shell_destructive
+
+  # Switching the machine off. These are also plain English words ("why did
+  # trading halt"), so outside shell tools they count only in an argument that
+  # holds a command, not in free text such as `input` or `code`.
+  - name: shell-power-off
+    action: hold
+    risk_level: CRITICAL
+    category: SYSTEM
+    tool_pattern: "shell|command|bash|terminal|exec|cmd|ssh"
+    when:
+      "*": {regex: &power_off "\\b(shutdown|reboot|halt|poweroff)\\b"}
+
+  - name: shell-power-off-argument
+    action: hold
+    risk_level: CRITICAL
+    category: SYSTEM
+    when:
+      "~(^|_)(commands?|cmds?|cli|shell|bash|sh|scripts?|argv|exec)(_|$)": {regex: *power_off}
+
+  # A command argument that names a destructive action: kubectl "delete",
+  # "aws ec2 terminate-instances", "git reset --hard", "--force". These are the
+  # words that make a tool NAME critical; inside free command text a word is
+  # weaker evidence (grep -r delete src/), so this is HIGH, not CRITICAL.
+  - name: command-destructive-word
+    action: hold
+    risk_level: HIGH
+    category: SYSTEM
+    when:
+      "~(^|_)(commands?|cmds?|cli)(_|$)":
+        regex: "(?<![a-z0-9])(delete|destroy|terminate|drop|purge|prune|uninstall|wipe|erase|remove|rm|rb|rmi|rmdir|del|kill|killall|pkill|truncate|reset|revoke|shutdown|reboot|force|sudo|drain|rollback)(?![a-z0-9])"
 
   # --- Examples (uncomment and adapt) -------------------------------------
   #
   # Auto-approve read-only SQL on one tool. Prefer a read-only database
-  # user as well: a regex can't prove a query is harmless.
+  # user as well: a regex can't prove a query is harmless. (Add `read_as: sql`
+  # to let ';' and keywords inside string literals pass; then also forbid the
+  # functions your database has for running SQL from a string.)
   # - name: sql-select-only
   #   action: allow
   #   tools: [run_sql]
@@ -109,6 +364,19 @@ argument_rules:
   #     query:
   #       regex: "^\\s*(select|with|explain)\\b[^;]*;?\\Z"
   #       not_regex: "\\b(insert|update|delete|drop|alter|truncate|create|grant|revoke|merge|call|exec|execute|into|copy|lock|set|pg_\\w+|lo_\\w+|dblink\\w*|load_file|outfile|sleep|benchmark)\\b"
+  #
+  # A generic SQL read tool can read every table. Hold the ones that matter to
+  # you. Matched on the text as sent, so quoting the name does not hide it.
+  # - name: sensitive-tables
+  #   action: hold
+  #   risk_level: HIGH
+  #   category: SENSITIVE
+  #   tools: [read_query, describe_table]
+  #   when:
+  #     "*": {regex: "\\b(secrets?|credentials?|api_keys?|tokens?|passwords?|sqlite_master|sqlite_schema|dbstat|pg_shadow|pg_authid)\\b"}
+  #
+  # A fetch tool you trust to go anywhere: list it in always_allow below. The
+  # URL rules step aside for it; the secret-file and metadata rules do not.
   #
   # Refunds: auto-approve up to $50, hold bigger ones as HIGH.
   # - name: small-refund

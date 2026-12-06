@@ -17,6 +17,7 @@ for var in (
     "ESCROW_AUTO_APPROVE",
     "ESCROW_AGENT_SIGNATURES",
     "ESCROW_PUBLIC_AUTHORITY",
+    "ESCROW_POLICY_PATH",
 ):
     os.environ.pop(var, None)
 
