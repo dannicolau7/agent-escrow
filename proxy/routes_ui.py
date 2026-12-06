@@ -46,6 +46,9 @@ async def resolve_action(req: ResolveRequest, request: Request):
 
     resolved_by = getattr(request.state, "key_label", None) or "unknown"
     rejection_reason = req.rejection_reason if req.decision == "REJECTED" else None
+    # The reason is stored, audited and shown to reviewers and to the agent: refuse text that cannot be.
+    if not _safe_json.encodable(req.action_id) or not _safe_json.encodable(rejection_reason):
+        raise HTTPException(status_code=422, detail="The request holds text that cannot be stored.")
 
     # The conditional UPDATE (WHERE status='PENDING') is the single point of
     # truth: exactly one reviewer wins, and the waiting agent reads the

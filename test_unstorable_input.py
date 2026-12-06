@@ -424,3 +424,21 @@ async def test_the_event_stream_and_notifications_cope_with_bad_text(monkeypatch
     await notifications.notify_action_resolved(
         action_id="act_1", tool_name="echo_\ud800", status="TIMEOUT", resolved_by="system"
     )
+
+
+async def test_a_reviewers_reason_that_cannot_be_stored_is_refused_and_the_call_stays_held(client):
+    held = asyncio.create_task(client.post("/mcp", content=_call("delete_record", '{"id":9}'), headers=AGENT))
+    await wait_until_held()
+    [row] = (await client.get("/api/pending", headers=VIEWER)).json()
+    admin = {"Authorization": "Bearer ops-secret", "Content-Type": "application/json"}
+    body = '{"action_id":"' + row["id"] + '","decision":"REJECTED","rejection_reason":"no \\ud800"}'
+    r = await client.post("/api/resolve", content=body.encode(), headers=admin)
+    assert r.status_code == 422
+    r = await client.post("/api/resolve", content=b'{"action_id":"\\ud800","decision":"APPROVED"}', headers=admin)
+    assert r.status_code == 422
+    # Nothing was decided, and every reviewer list still answers.
+    assert [p["id"] for p in (await client.get("/api/pending", headers=VIEWER)).json()] == [row["id"]]
+    assert (await client.get("/api/audit", headers=VIEWER)).status_code == 200
+    held.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await held
