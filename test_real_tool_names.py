@@ -150,6 +150,23 @@ def test_kubectl_get_of_secrets_is_held_as_sensitive():
         assert (result["action"], result["risk_level"], result["category"]) == ("HOLD", "HIGH", "SENSITIVE"), value
 
 
+def test_any_kubectl_tool_with_secret_in_its_arguments_is_held():
+    """Regression: only the exact names kubectl_get / kubectl_describe and the argument
+    `resourceType` were covered, so "kubectl_list" or "kubectl-get" of secrets passed."""
+    for name, args in [
+        ("kubectl_list", {"resourceType": "secrets"}),
+        ("kubectl-get", {"resourceType": "secrets"}),
+        ("kubectlGet", {"resourceType": "Secret"}),
+        ("kubectl_get", {"resource": "secrets"}),
+        ("kubectl_search", {"kind": "Secret"}),
+        ("kubectl_get", {"resourceType": "pods", "name": "secret/db"}),
+    ]:
+        result = classify_tool_call(name, args)
+        assert (result["action"], result["risk_level"], result["category"]) == ("HOLD", "HIGH", "SENSITIVE"), name
+    assert classify_tool_call("kubectl_get", {"resourceType": None})["action"] == "HOLD"
+    assert _passes("kubectl_list", {"resourceType": "pods"})
+
+
 # --- Hard limit 2: held reads ---------------------------------------------------------
 
 
@@ -422,6 +439,93 @@ def test_bypass_names_are_held(name):
     assert classify_tool_call(name)["action"] == "HOLD", name
 
 
+@pytest.mark.parametrize(
+    "name",
+    [
+        # "view", "count" and "show" are nouns as well as read verbs.
+        "view_update",
+        "view_refresh",
+        "view_run",
+        "view_push",
+        "view_merge",
+        "view_deploy",
+        "view_open",
+        "count_update",
+        "count_increment",
+        "show_run_script",
+        "show_export",
+        "viewUpdate",
+        "slack_view_update",
+        "slack_view_push",
+        "slack_view_open",
+        "sql_view_update",
+        "postgres_view_refresh",
+        "redis_count_increment",
+        # Secrets written as one word, in every read form.
+        "get_apikey",
+        "get_kubeconfig",
+        "get_connectionstring",
+        "find_accesstoken",
+        "view_cookie",
+        "show_passwd",
+        "storage_account_sas_get",
+        "storage_account_accesskey_list",
+        "aks_cluster_kubeconfig_get",
+        "cosmos_account_connectionstring_list",
+        "iothub_device_connectionstring_show",
+        "slack_get_authtoken",
+    ],
+)
+def test_noun_verbs_and_one_word_secrets_are_held(name):
+    """Regression: these were LOW/READ when "view", "count" and "show" became read verbs
+    and namespaces opened the last-word form."""
+    assert classify_tool_call(name)["action"] == "HOLD", name
+
+
+@pytest.mark.parametrize(
+    "name", ["view_file", "count_rows", "show_tables", "count", "view", "slack_view_channel", "workbooks_show"]
+)
+def test_noun_verbs_still_pass_plain_reads(name):
+    assert _passes(name), name
+
+
+def test_one_word_secrets_are_labelled_sensitive():
+    for name in ("get_apikey", "storage_account_sas_get", "aks_cluster_kubeconfig_get"):
+        result = classify_tool_call(name)
+        assert (result["risk_level"], result["category"]) == ("HIGH", "SENSITIVE"), name
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "get_network_request ",
+        " get_network_request",
+        "Get_Network_Request",
+        "getNetworkRequest",
+        "get-network-request",
+        "get.network.request",
+        "get__network__request",
+        "firecrawl-search-feedback",
+        "firecrawlSearchFeedback",
+        "firecrawl_search_feedback\n",
+        "deployOneOffDyno",
+    ],
+)
+def test_always_hold_covers_the_same_words_written_another_way(name):
+    """Regression: always_hold compared exact text, so the two shipped entries that read
+    like reads passed again with a trailing space, camelCase or a hyphen."""
+    assert classify_tool_call(name)["action"] == "HOLD", name
+    # An argument `allow` rule can never free one either (always_hold beats allow rules).
+    assert config._held_entry(config._names(), name) is not None
+
+
+def test_always_hold_variant_keeps_the_entry_label():
+    result = classify_tool_call("firecrawl-search-feedback")
+    assert (result["risk_level"], result["category"]) == ("MEDIUM", "COMMUNICATION")
+    result = classify_tool_call("deployOneOffDyno")
+    assert (result["risk_level"], result["category"]) == ("HIGH", "SYSTEM")
+
+
 def test_listed_mode_ignores_every_name_form(monkeypatch):
     monkeypatch.setenv("ESCROW_AUTO_APPROVE", "listed")
     for name in ("find_projects", "jira_get_issue", "linear_getIssues", "storage_account_list", "kubectl_get", "count"):
@@ -547,6 +651,8 @@ def test_highest_risk_rule_gives_the_label(tmp_path):
         ("rules: {auto_approve_verbs: [get, lock], state_words: [lock]}", "read verbs and also"),
         ("rules: {auto_approve_verbs: [get, and]}", "read verbs and also"),
         ("rules: {auto_approve_verbs: [get], trailing_read_verbs: [list]}", "must also be in auto_approve_verbs"),
+        ("rules: {auto_approve_verbs: [get], noun_read_verbs: [view]}", "must also be in auto_approve_verbs"),
+        ("rules: {auto_approve_verbs: [get], noun_read_verbs: 'get'}", "must be a list of words"),
         # An exception that nothing else holds would free the name.
         ("rules: {mutations: [{words: [key], unless_words: [press], override_read: true}]}", "would stop being held"),
         (

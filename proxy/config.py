@@ -28,6 +28,7 @@ _RULES_KEYS = {
     "auto_approve_prefixes",
     "read_namespaces",
     "trailing_read_verbs",
+    "noun_read_verbs",
     "state_words",
     "chain_words",
     "mutations",
@@ -66,11 +67,17 @@ class NamePolicy:
     read_verbs: frozenset[str]
     namespaces: frozenset[str]
     trailing_verbs: frozenset[str]
+    # Read verbs that are also nouns ("view", "count"): a name led by one is checked as
+    # strictly as the last-word form, so "view_update" and "count_increment" are held.
+    noun_verbs: frozenset[str]
     state_words: frozenset[str]
     chain_words: frozenset[str]
     mutations: tuple[MutationRule, ...]
     # name -> (risk_level, category); None means "take it from the name rules".
     always_hold: dict[str, tuple[str | None, str | None]]
+    # The words of each always_hold name -> that name, so "getNetworkRequest" and
+    # "get-network-request" are held like the listed "get_network_request".
+    always_hold_words: dict[tuple[str, ...], str]
     always_allow: frozenset[str]
 
 
@@ -214,6 +221,7 @@ def _compile_names(policies: dict[str, Any]) -> NamePolicy:
     # Back-compat: "get_" style prefixes → "get"
     verbs |= _word_list([str(p).rstrip("_-.") for p in prefixes], "rules.auto_approve_prefixes")
     trailing = _word_list(rules.get("trailing_read_verbs"), "rules.trailing_read_verbs")
+    noun_verbs = _word_list(rules.get("noun_read_verbs"), "rules.noun_read_verbs")
     namespaces = _word_list(rules.get("read_namespaces"), "rules.read_namespaces")
     state_words = _word_list(rules.get("state_words"), "rules.state_words")
     chain = rules.get("chain_words", list(_DEFAULT_CHAIN_WORDS))
@@ -236,6 +244,12 @@ def _compile_names(policies: dict[str, Any]) -> NamePolicy:
             "(the last-word rule is the narrower of the two)"
         )
 
+    if noun_verbs - verbs:
+        raise PolicyError(
+            f"rules.noun_read_verbs: {sorted(noun_verbs - verbs)} must also be in auto_approve_verbs "
+            "(the list only makes a read verb stricter)"
+        )
+
     always_hold = _compile_always_hold(policies.get("always_hold"))
     allow_raw = policies.get("always_allow") or []
     if not isinstance(allow_raw, list) or not all(isinstance(n, str) and n for n in allow_raw):
@@ -248,10 +262,12 @@ def _compile_names(policies: dict[str, Any]) -> NamePolicy:
         read_verbs=frozenset(verbs),
         namespaces=namespaces,
         trailing_verbs=trailing,
+        noun_verbs=noun_verbs,
         state_words=state_words,
         chain_words=chain_words,
         mutations=mutations,
         always_hold=always_hold,
+        always_hold_words={tuple(words): name for name in always_hold if (words := tokenize(name))},
         always_allow=frozenset(allow_raw),
     )
 
@@ -301,6 +317,8 @@ def tokenize(tool_name: str) -> list[str]:
 # Name-based precedence (highest → lowest):
 #   1. always_hold list   → HOLD, with the entry's own risk and category, or
 #      else whatever the mutation rules say about the name (at least MEDIUM).
+#      A name made of the same words as an entry ("getNetworkRequest" for
+#      "get_network_request") is held like the entry.
 #   2. always_allow list  → AUTO_APPROVE/LOW/READ
 #   3. Reads by name (skipped when ESCROW_AUTO_APPROVE=listed).  The name has
 #      no chaining word ("and", "then", …), no `override_read` rule matches
@@ -311,7 +329,9 @@ def tokenize(tool_name: str) -> list[str]:
 #        c. its first word is a listed namespace, its LAST
 #           word is a trailing read verb, and no mutation
 #           or state word comes after the namespace          storage_account_list
-#      A read verb anywhere else never counts.
+#      A read verb anywhere else never counts.  When the read verb in a or b
+#      is also a noun (`noun_read_verbs`: "view", "count", "show"), the rest of
+#      the name is checked as strictly as in c ("view_update" is held).
 #   4. rules.mutations    → HOLD with the risk/category of the matching rule
 #      with the highest risk (the earlier rule on a tie).  Each rule matches
 #      whole words of the tool name (`words:`) and/or a regex (`pattern:`).
@@ -333,7 +353,7 @@ def classify_tool_call(tool_name: str, arguments: Any = None) -> dict[str, str]:
         tool_name = ""  # not a name at all: no name rule can pass it, so it is held
     args = arguments if arguments is not None else {}
 
-    if tool_name in _names().always_hold:
+    if _held_entry(_names(), tool_name) is not None:
         result = _classify_name(tool_name)
     else:
         allow = next((r for r in _ARG_RULES if r.action == "allow" and rule_matches(r, tool_name, args)), None)
@@ -362,18 +382,23 @@ def _reads_by_name(p: NamePolicy, words: list[str], word_set: set[str], matching
     if any(rule.override_read for rule in matching):
         return False
     if words[0] in p.read_verbs:
-        return True
+        return words[0] not in p.noun_verbs or _nothing_but_nouns(p, words[1:], matching)
     # Past this point the first word must be a namespace the operator listed.
     if len(words) < 2 or words[0] not in p.namespaces:
         return False
     rest = words[1:]
     if rest[0] in p.read_verbs:
-        return True
+        return rest[0] not in p.noun_verbs or _nothing_but_nouns(p, rest[1:], matching)
     # Last word is a read verb ("storage_account_list").  The words in between could be
     # anything, so this form is the strictest: a mutation rule of any kind, or a state
     # word, after the namespace holds the call ("slack_mark_read", "kv_lock_get").
     if rest[-1] not in p.trailing_verbs:
         return False
+    return _nothing_but_nouns(p, rest, matching)
+
+
+def _nothing_but_nouns(p: NamePolicy, rest: list[str], matching: list[MutationRule]) -> bool:
+    """The strict check: no state word and no mutation rule of any kind in these words."""
     rest_set = set(rest)
     if p.state_words & rest_set:
         return False
@@ -381,6 +406,16 @@ def _reads_by_name(p: NamePolicy, words: list[str], word_set: set[str], matching
         if rule.words & rest_set or (rule.pattern is not None and rule in matching):
             return False
     return True
+
+
+def _held_entry(p: NamePolicy, tool_name: str) -> str | None:
+    """The always_hold entry this name falls under: the exact name, or the same words
+    written another way ("getNetworkRequest", "get-network-request", a trailing space)."""
+    if tool_name in p.always_hold:
+        return tool_name
+    if len(tool_name) > MAX_NAME_CHARS:
+        return None  # held anyway unless always_allow names it exactly
+    return p.always_hold_words.get(tuple(tokenize(tool_name)))
 
 
 def _classify_name(tool_name: str) -> dict[str, str]:
@@ -398,8 +433,9 @@ def _classify_name(tool_name: str) -> dict[str, str]:
         risk, category = top.risk_level, top.category
 
     # 1. Explicit hold list (overrides everything)
-    if tool_name in p.always_hold:
-        own_risk, own_category = p.always_hold[tool_name]
+    entry = _held_entry(p, tool_name)
+    if entry is not None:
+        own_risk, own_category = p.always_hold[entry]
         return {"action": "HOLD", "risk_level": own_risk or risk, "category": own_category or category}
 
     # 2. Explicit allow list

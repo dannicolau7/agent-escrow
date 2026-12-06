@@ -26,6 +26,12 @@ rules:
     - show
     - view
 
+  # Read verbs that are also nouns.  "view_update" changes a view and
+  # "count_increment" changes a counter, so a name led by one of these passes
+  # only when no mutation word of any kind and no state word comes after it
+  # ("view_file", "count_rows" and "show_tables" still pass).
+  noun_read_verbs: [count, show, view]
+
   # Vendor or product words that servers put in front of every tool name
   # ("linear_getIssues", "API-get-user", "kv_list").  Only the FIRST word of a
   # name is compared, and one word is skipped.  The word proves nothing by
@@ -173,7 +179,11 @@ rules:
     # Reads that hand over secrets, and words that act for someone else.  A name that
     # starts with a read verb is still held ("get_secret", "list_api_keys", "read_env").
     - words: [secret, secrets, credential, credentials, password, passwords, token, tokens,
-              key, keys, env, impersonate]
+              key, keys, env, impersonate,
+              # the same things written as one word ("storage_account_accesskey_list")
+              apikey, apikeys, accesskey, accesskeys, accesstoken, accesstokens, authtoken,
+              connectionstring, connectionstrings, connstring, kubeconfig, sas, passwd, pwd,
+              creds, privatekey, sshkey, cookie, cookies, jwt, passphrase]
       unless_words: [press, keyboard, keypress, hotkey]
       risk_level: HIGH
       category: SENSITIVE
@@ -271,6 +281,16 @@ argument_rules:
     when:
       resourceType: {regex: "secret"}
 
+  # The same for any kubectl tool ("kubectl-get", "kubectl_list", "kubectlDescribe"):
+  # "secret" anywhere in its arguments holds it, whatever the argument is called.
+  - name: kubectl-secrets-any-argument
+    action: hold
+    risk_level: HIGH
+    category: SENSITIVE
+    tool_pattern: "kubectl|kube|k8s"
+    when:
+      "*": {regex: "secret"}
+
   # --- Examples (uncomment and adapt) -------------------------------------
   #
   # Auto-approve read-only SQL on one tool. Prefer a read-only database
@@ -312,6 +332,8 @@ argument_rules:
 # without a person (see README "What the shipped lists pass").
 #
 # Named tools that always require human approval, regardless of rules.
+# The same words written another way ("deployOneOffDyno", "get-network-request")
+# are held too.
 # An entry is a tool name, or a mapping that gives the label the reviewer sees:
 #   - {name: deploy_one_off_dyno, risk_level: HIGH, category: SYSTEM}
 # A plain name gets the label the mutation rules give it (at least MEDIUM).

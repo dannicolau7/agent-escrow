@@ -102,11 +102,13 @@ Send keys as `Authorization: Bearer <key>` or `X-Api-Key: <key>`. `?api_key=` is
 
 Tool names are split into words (`get_user`, `get-user` and `getUser` all become `get user`). Rules in `proxy/policies.yaml`, highest precedence first:
 
-1. `always_hold` / `always_allow` — exact tool names. An `always_hold` entry can carry the label the reviewer sees: `{name: deploy_one_off_dyno, risk_level: HIGH, category: SYSTEM}`. A plain name gets the label the word lists give it.
+1. `always_hold` / `always_allow` — exact tool names. A name made of the same words as an `always_hold` entry (`getNetworkRequest`, `get-network-request`, a trailing space) is held like the entry; `always_allow` stays exact. An `always_hold` entry can carry the label the reviewer sees: `{name: deploy_one_off_dyno, risk_level: HIGH, category: SYSTEM}`. A plain name gets the label the word lists give it.
 2. **Reads by name** → auto-approved. The name must have no chaining word (`and`, `then`, `or`, …) and take one of three forms:
    - **Read verb first**: `get`, `list`, `search`, `read`, `describe`, `find`, `retrieve`, `count`, `show`, `view` (`get_user`, `find_projects`).
    - **A listed namespace, then a read verb**: `jira_get_issue`, `linear_getIssues`, `API-get-user`, `kv_list`. The namespaces are the `read_namespaces` list: vendor and product prefixes of public servers. Add your own server's prefix; only the first word is compared and one word is skipped.
    - **A listed namespace, and a read verb as the last word** (`get`, `list`, `describe`, `show`, `search`): `storage_account_list`, `sql_db_get`. This form is the strictest: any mutation word or state word (`lock`, `export`, `archive`, …) after the namespace holds the call.
+
+   `count`, `show` and `view` are nouns as well as verbs (`noun_read_verbs`), so a name led by one of them is checked as strictly as the last form: `view_file` and `count_rows` pass, `view_update`, `count_increment` and `slack_view_push` are held.
 
    A read verb anywhere else never counts: `azurebackup_governance_soft-delete`, `appconfig_kv_lock_set`, `mark_read` and `widget_account_list` (no listed namespace) are held. In every form a destructive word holds the call (`get_user_delete`, `jira_get_issue_delete`), and so do names that hand over secrets or a shell (`get_secret`, `list_api_keys`, `read_env`) and names with a state-changing word (`get_config_set`, `read_exec`, `find_replace`). `fetch`, `query`, `execute`, `export` and `download` are not read verbs: they fetch URLs, run SQL or code, or move data out. With `ESCROW_AUTO_APPROVE=listed` this whole step is skipped: only `always_allow` runs without review, because a name is not proof of what a tool does.
 3. Mutation word lists. Every list is checked and the highest risk gives the label:
@@ -116,7 +118,7 @@ Tool names are split into words (`get_user`, `get-user` and `getUser` all become
 | CRITICAL | delete, drop, destroy, purge, remove, erase, wipe, kill, reset | DESTRUCTIVE |
 | HIGH | rollback, revert, cleanup, unlink, logout, clear, flush | DESTRUCTIVE |
 | HIGH | exec, execute, eval, shell, bash, ssh, psql, kubectl, helm, command, script; `start_process`, `call_aws` | SYSTEM |
-| HIGH | secret, credential, password, token, key (not a keyboard key: `press_key` is MEDIUM), env | SENSITIVE |
+| HIGH | secret, credential, password, token, key (not a keyboard key: `press_key` is MEDIUM), env; one-word forms such as apikey, accesskey, connectionstring, kubeconfig, sas, cookie | SENSITIVE |
 | HIGH | refund, charge, transfer, pay, withdraw, purchase, payment, invoice, subscription, coupon, price | FINANCIAL |
 | MEDIUM | send, email, notify, publish, post, broadcast | COMMUNICATION |
 | MEDIUM | update, write, push, create, deploy, run, merge | GENERIC_WRITE |
@@ -140,7 +142,7 @@ What the shipped lists pass, measured on 1,492 tools from 48 public MCP server l
 
 `test_real_tool_names.py` holds both numbers: zero tools that are not plain reads may pass in either mode, and the share of reads held may not go up.
 
-Two things a name cannot tell you, which the shipped argument rules cover only for the cases found in that survey: a read tool that fetches a URL when asked (`read_file` with `isUrl: true` or a URL as `path` is held), and a read that returns secrets (`kubectl_get` with `resourceType: secrets` is held). A generic read tool still reads whatever its argument points at (`read_file` of `.env`, `read_query` on any table). If that matters for your server, use `listed` mode or add a hold rule.
+Two things a name cannot tell you, which the shipped argument rules cover only for the cases found in that survey: a read tool that fetches a URL when asked (`read_file` with `isUrl: true` or a URL as `path` is held), and a read that returns secrets (`kubectl_get` with `resourceType: secrets` is held, and so is any kubectl tool with `secret` anywhere in its arguments). A generic read tool still reads whatever its argument points at (`read_file` of `.env`, `read_query` on any table). If that matters for your server, use `listed` mode or add a hold rule.
 
 ### Argument rules
 
