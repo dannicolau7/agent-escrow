@@ -13,7 +13,26 @@ AgentEscrow classifies risk from the body, so a header cannot fool *this*
 proxy — but it can fool whatever sits in front of or behind it, so a
 disagreement is treated as a bypass attempt: refused and audited, never ignored.
 
-Two deliberate choices:
+What is checked, and what is not:
+
+* `Mcp-Method` and `Mcp-Name` are validated against the body.  The proxy knows
+  exactly what they mirror (`method`, `params.name`/`params.uri`), so it can
+  check them correctly, and they are what a router or load balancer would route
+  on — `Mcp-Name: get_user` over a body calling `delete_user` is the bypass this
+  module exists for.
+* `Mcp-Param-{Name}` is **not** validated against the body, and must not be:
+  `{Name}` is the tool's `x-mcp-header` annotation, an RFC 9110 token that is
+  usually *not* the property's name (`x-mcp-header: "User-Id"` on `user_id`) and
+  may annotate a nested property.  Mapping token to property needs the tool's
+  `inputSchema`, which an intermediary does not have, so any guess at it
+  false-refuses conformant clients.  The specification settles it: "Intermediate
+  servers that do not recognize an `Mcp-Param-{Name}` header MUST forward it and
+  otherwise ignore it."  The component that must check those headers is the
+  upstream server, which has the schema.  Nothing is lost here: the proxy
+  classifies risk from the body's tool name and arguments and never reads
+  `Mcp-Param`, so a `Mcp-Param` disagreement cannot affect its own decision.
+
+Two more deliberate choices:
 
 * A request carrying no mirrored header at all is left alone, so every 2025-era
   client behaves exactly as before.
@@ -170,37 +189,35 @@ def _single(headers: Iterable[tuple[str, str]]) -> dict[str, str]:
     return seen
 
 
-def _fold_arguments(arguments: dict[str, Any]) -> dict[str, str | None]:
-    """Case-fold the argument names once: lower-case name -> the one real key, or
-    None when two keys collide case-insensitively (ambiguous, fails closed).
+def _check_forwardable(header: str, raw: str) -> None:
+    """Refuse an `Mcp-Param-*` value that cannot be forwarded verbatim.
 
-    Built in a single pass so matching N `Mcp-Param-*` headers against an
-    M-argument body is O(N + M), not O(N * M): a body can carry attacker-chosen
-    arguments and a request attacker-chosen headers, and the proxy is a single
-    async worker, so a per-header scan of the whole body is a denial-of-service
-    lever (one request stalls every other).
+    This is the *only* check kept on a param value, and it is not a comparison
+    with the body: it is about the bytes the proxy is obliged to pass on.  A
+    value carrying CR, LF or NUL must never be passed on (that is header
+    splitting), and the other control characters — and leading or trailing
+    whitespace — are not a valid RFC 9110 field value either, so an HTTP client
+    refuses to send them: forwarding such a value would fail inside the proxy
+    rather than at the server that can judge it.  The specification lists "a
+    header value containing invalid characters" as a validation failure, so this
+    is a refusal the specification allows an intermediary to make, and a
+    conformant client never triggers it: it encodes such a value with the
+    `=?base64?…?=` sentinel instead.
+
+    Everything else about a param value is forwarded and ignored, including a
+    malformed sentinel.  A malformed sentinel is a client bug, but only the
+    upstream knows what the value was supposed to mirror, and the specification
+    tells an intermediary that does not recognise the header to forward it: when
+    in doubt, forward.
     """
-    folded: dict[str, str | None] = {}
-    for key in arguments:
-        lower = key.lower()
-        folded[lower] = None if lower in folded else key
-    return folded
-
-
-def _argument(arguments: dict[str, Any], folded: dict[str, str | None], suffix: str, header: str) -> Any:
-    """The argument an `Mcp-Param-{Name}` header names.
-
-    Header names are case-insensitive and `x-mcp-header` names are unique
-    case-insensitively within an `inputSchema`, so the match is case-insensitive —
-    but if the body happens to hold two arguments that differ only in case the
-    header is ambiguous, which fails closed.  `folded` is `_fold_arguments(arguments)`.
-    """
-    if suffix not in folded:
-        raise HeaderMismatch(f"Header mismatch: {header} header mirrors an argument the body does not contain", header)
-    key = folded[suffix]
-    if key is None:
-        raise HeaderMismatch(f"Header mismatch: {header} header matches more than one argument", header)
-    return arguments[key]
+    if raw != raw.strip(" \t"):
+        raise HeaderMismatch(
+            f"Header mismatch: {header} header value has leading or trailing whitespace, "
+            "which cannot be forwarded (encode it with =?base64?…?=)",
+            header,
+        )
+    if any((ord(ch) < 0x20 and ch != "\t") or ord(ch) == 0x7F for ch in raw):
+        raise HeaderMismatch(f"Header mismatch: {header} header value contains invalid characters", header)
 
 
 def _check_version(headers: Iterable[tuple[str, str]]) -> None:
@@ -256,33 +273,40 @@ def validate(headers: Iterable[tuple[str, str]], payload: dict[str, Any]) -> Non
             raise HeaderMismatch(f"Header mismatch: {NAME_HEADER} header was sent with no params", NAME_HEADER)
         _check_value(NAME_HEADER, got, params.get(field))
 
-    param_headers = {k: v for k, v in present.items() if k.startswith(PARAM_PREFIX)}
-    if not param_headers:
-        return
-    arguments = params.get("arguments") if isinstance(params, dict) else None
-    if not isinstance(arguments, dict):
-        raise HeaderMismatch(
-            f"Header mismatch: {sorted(param_headers)[0]} header was sent with no tool arguments",
-            sorted(param_headers)[0],
-        )
-    folded = _fold_arguments(arguments)
-    for header in sorted(param_headers):
-        got = _decode(param_headers[header], header)
-        _check_value(header, got, _argument(arguments, folded, header[len(PARAM_PREFIX) :], header))
+    # `Mcp-Param-*`: forwarded and ignored, never compared with the body — the
+    # token in the header name comes from the tool's `x-mcp-header` annotation and
+    # cannot be mapped to a property without the `inputSchema` (see this module's
+    # docstring).  Only the value's forwardability is checked, in a single pass, so
+    # N headers cost O(N).
+    for header in sorted(present):
+        if header.startswith(PARAM_PREFIX):
+            _check_forwardable(header, present[header])
 
 
 def for_upstream(payload: dict[str, Any], inbound: Iterable[tuple[str, str]]) -> dict[str, str]:
     """The mirrored headers to send upstream with `payload`.
 
-    Computed from the body the proxy is actually sending, never copied from the
-    agent's request, so the upstream cannot be handed a header that disagrees with
-    the body it is given (it would answer -32020 itself, and rightly).
+    `Mcp-Method` and `Mcp-Name` are **minted** from the body the proxy is actually
+    sending, never copied from the agent's request, so the upstream cannot be
+    handed a header that disagrees with the body it is given (it would answer
+    -32020 itself, and rightly).  The proxy can do that because it knows what
+    those two headers mirror.
 
-    Only minted when the inbound request was itself mirrored: a 2025-era request
-    goes upstream exactly as it does today.  Unrecognised `Mcp-Param-*` headers
-    are forwarded, as the specification requires of intermediaries, but only in
-    the form that matches the body being sent — their value is taken from the
-    body's arguments, not from the agent's header.
+    `Mcp-Param-*` headers are **forwarded unchanged**, as the specification
+    requires of an intermediary that does not recognise them.  They cannot be
+    minted: the token in the header name comes from the tool's `x-mcp-header`
+    annotation, and without the `inputSchema` there is no way to know which
+    property — possibly nested — it belongs to.  Forwarding the agent's header is
+    nevertheless safe today because a reviewer cannot edit arguments
+    (`ResolveRequest` carries only `action_id`, `decision` and
+    `rejection_reason`), so the body that goes upstream carries exactly the
+    arguments the agent sent and the inbound param headers still describe it.  If
+    that ever stops being true — if anything in the proxy edits `arguments` —
+    forwarding becomes wrong and re-minting is impossible without the schema, so
+    the param headers must then be **dropped** rather than minted.
+
+    Only sent when the inbound request was itself mirrored: a 2025-era request
+    goes upstream exactly as it does today.
     """
     inbound_pairs = list(inbound)
     try:
@@ -300,23 +324,9 @@ def for_upstream(payload: dict[str, Any], inbound: Iterable[tuple[str, str]]) ->
     field = _NAME_FIELD.get(method) if isinstance(method, str) else None
     if field and isinstance(params, dict) and isinstance(params.get(field), str):
         out[NAME_HEADER] = _encode(params[field])
-    arguments = params.get("arguments") if isinstance(params, dict) else None
-    if isinstance(arguments, dict):
-        folded = _fold_arguments(arguments)  # one pass, so forwarding stays O(headers + arguments)
-        for header in present:
-            if not header.startswith(PARAM_PREFIX):
-                continue
-            suffix = header[len(PARAM_PREFIX) :]
-            key = folded.get(suffix)
-            if key is None:
-                continue  # the body does not carry it (or it is ambiguous): forwarding it would mismatch upstream
-            value = arguments[key]
-            if isinstance(value, bool):
-                out[header] = "true" if value else "false"
-            elif isinstance(value, int):
-                out[header] = str(value)
-            elif isinstance(value, str):
-                out[header] = _encode(value)
+    for header, value in present.items():
+        if header.startswith(PARAM_PREFIX):
+            out[header] = value  # unchanged, as the specification requires
     return out
 
 

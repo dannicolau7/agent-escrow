@@ -110,8 +110,14 @@ def _extra_inputs(params: dict, forward_headers: dict | None) -> dict:
     `params.inputResponses` and `params.requestState` (multi-round tool
     requests), and an `x-mcp-header` argument also travels as an `Mcp-Param-*`
     header.  A reviewer approves one exact call, so all of that is recorded with
-    the action, not only `arguments`.  The header values are not repeated: the
-    inbound check already proved each equals the argument of the same name.
+    the action, not only `arguments`.
+
+    Only the *names* of the param headers are recorded.  Their values are not
+    validated against the body and cannot be (`mirrored_headers`: the token is an
+    `x-mcp-header` annotation, not a property name), so the authoritative copy of
+    every argument is `arguments` itself, which is already stored; the names say
+    that the call came from a 2026-era client and which annotated arguments it
+    carried.
     """
     extra: dict[str, Any] = {}
     for field in ("inputResponses", "requestState"):

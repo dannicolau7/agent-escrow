@@ -19,9 +19,27 @@ from fastapi import FastAPI, Request
 from fastapi.responses import Response
 
 TOOLS = [
-    {"name": "get_user", "description": "Read a user", "inputSchema": {"type": "object"}},
+    # `get_user` carries MCP 2026-07-28 `x-mcp-header` annotations so a real client
+    # mirrors arguments into `Mcp-Param-*` headers: a token that is NOT the
+    # property's name ("User-Id" on `user_id`) and one on a nested property, which
+    # is what a conformant client actually sends.
+    {
+        "name": "get_user",
+        "description": "Read a user",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "user_id": {"type": "string", "x-mcp-header": "User-Id"},
+                "filter": {"type": "object", "properties": {"path": {"type": "string", "x-mcp-header": "Path"}}},
+            },
+        },
+    },
     {"name": "list_orders", "description": "List orders", "inputSchema": {"type": "object"}},
-    {"name": "delete_user", "description": "Delete a user", "inputSchema": {"type": "object"}},
+    {
+        "name": "delete_user",
+        "description": "Delete a user",
+        "inputSchema": {"type": "object", "properties": {"user_id": {"type": "string", "x-mcp-header": "User-Id"}}},
+    },
     {"name": "transfer_funds", "description": "Move money", "inputSchema": {"type": "object"}},
     {"name": "send_email", "description": "Send an email", "inputSchema": {"type": "object"}},
 ]
@@ -32,6 +50,9 @@ _last: dict = {}
 # Sessions a client ended with DELETE, and tool calls that ran to the end: GET /_state
 _ended: set[str] = set()
 _completed: list[str] = []
+# The last few POSTs, newest last, for tests that need one request in particular
+# (a client may send others, even in the background, after the one under test).
+_requests: list[dict] = []
 
 
 def _sse(message: dict, session_id: str) -> Response:
@@ -42,6 +63,11 @@ def _sse(message: dict, session_id: str) -> Response:
 @app.get("/_last")
 async def last():
     return _last
+
+
+@app.get("/_requests")
+async def requests_seen():
+    return _requests
 
 
 @app.get("/_state")
@@ -83,7 +109,11 @@ async def mcp(request: Request):
         x_api_key=request.headers.get("x-api-key"),
         mcp_session_id=request.headers.get("mcp-session-id"),
         accept=request.headers.get("accept"),
+        # MCP 2026-07-28 mirrored headers, so a test can see what the proxy passed on.
+        mirrored_headers={k.lower(): v for k, v in request.headers.items() if k.lower().startswith("mcp-")},
     )
+    _requests.append(dict(_last))
+    del _requests[:-50]
 
     if "id" not in payload:  # notification
         return Response(status_code=202)
@@ -97,7 +127,11 @@ async def mcp(request: Request):
             "serverInfo": {"name": "fake-upstream", "version": "1.0"},
         }
     elif method == "tools/list":
-        result = {"tools": TOOLS}
+        listed: dict[str, object] = {"tools": TOOLS}
+        # Required of a tools/list result from MCP 2026-07-28 on.
+        if request.headers.get("mcp-protocol-version") == "2026-07-28":
+            listed.update(resultType="result", cacheScope="public", ttlMs=60000)
+        result = listed
     elif method == "tools/call":
         name = payload.get("params", {}).get("name")
         args = payload.get("params", {}).get("arguments", {})
@@ -116,6 +150,10 @@ async def mcp(request: Request):
             ],
             "isError": failed,
         }
+        # MCP 2026-07-28 made `resultType` required on a tools/call result; a client
+        # on that revision refuses an answer without it.
+        if request.headers.get("mcp-protocol-version") == "2026-07-28":
+            result["resultType"] = "result"
     elif method == "ping":
         result = {}
     else:
