@@ -344,3 +344,46 @@ def test_async_mode_end_to_end(tmp_path):
         assert last["authorization"] == "Bearer upstream-token"
     finally:
         s.stop()
+
+
+def test_text_that_cannot_be_stored_is_refused_and_never_blinds_the_reviewer(stack):
+    """A lone surrogate, NaN or an overflowing number is refused at the door; and a bad row
+    left in the database by an older version does not make the reviewer API answer 500."""
+    import sqlite3
+
+    def post(body: bytes) -> dict:
+        r = httpx.post(f"{stack.url}/mcp", content=body, headers={"authorization": "Bearer k-agent"}, timeout=10.0)
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    call = b'{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"%s","arguments":%s}}'
+    assert post(call % (b"transfer_funds", rb'{"to":"\ud800"}'))["error"]["code"] == -32600
+    assert post(call % (b"get_user", rb'{"id":"\ud800"}'))["error"]["code"] == -32600
+    assert post(call % (b"get_user", b'{"id":1e400}'))["error"]["code"] == -32600
+    assert post(call % (b"get_user", b'{"id":NaN}'))["error"]["code"] == -32700
+
+    assert httpx.get(f"{stack.upstream_url}/_last").json().get("payload", {}).get("method") != "tools/call"
+    assert stack.api("GET", "/api/pending", "k-viewer").json() == []
+    assert stack.api("GET", "/api/history", "k-viewer").json() == []
+    audit = stack.api("GET", "/api/audit", "k-viewer")
+    assert audit.status_code == 200
+    refused = [row for row in audit.json() if row["event_type"] == "rpc.refused"]
+    assert len(refused) == 4 and all(set(row["detail"]) == {"reason"} for row in refused)
+
+    # A row as an older version stored it. On restart it is rejected as stale and lands in history.
+    stack.stop_proxy()
+    conn = sqlite3.connect(stack.db)
+    conn.execute(
+        "INSERT INTO pending_actions (id, rpc_id, tool_name, category, risk_level, reason, raw_arguments, status,"
+        " submitted_by, created_at) VALUES ('act_old', '3', 'echo', 'UNKNOWN', 'MEDIUM', 'r', ?, 'PENDING', 'bot',"
+        " '2026-01-01T00:00:00+00:00')",
+        (r'{"message": "\ud800", "n": NaN}',),
+    )
+    conn.commit()
+    conn.close()
+    stack.start_proxy()
+    history = stack.api("GET", "/api/history", "k-viewer")
+    assert history.status_code == 200, history.text
+    assert history.json()[0]["raw_arguments"] == {"message": "\ufffd", "n": "NaN"}
+    for path in ("/api/pending", "/api/audit", "/api/audit/export", "/api/audit/export?format=jsonl"):
+        assert stack.api("GET", path, "k-admin").status_code == 200, path

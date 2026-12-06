@@ -36,6 +36,12 @@ _Last updated: 2026-12-05 (a rejection can come back as a tool result)_
 - [ ] **Regex cost.** Argument-rule patterns run on agent-supplied text up to 100,000 characters. A slow pattern could stall the single instance. Measure, and add a time or length guard.
 - [ ] **Independent security review** before a customer relies on it. The checks so far were targeted probing, not a penetration test.
 
+## Done the week of 2026-11-30
+
+- [x] **One request could blind the reviewers.** Found in trials against a real MCP server (2026-12-06): a `tools/call` argument holding half of a UTF-16 surrogate pair (`\ud800`) was stored, and from then on `/api/pending`, `/api/history` and `/api/audit` answered 500 for everyone. `/mcp` now refuses such a body, and `NaN`, `Infinity` and numbers that overflow, before anything is classified, stored or forwarded, and audits the refusal without the body. The reviewer API, the audit export and the live event stream cope with a bad row that is already stored.
+- [x] **The same through nesting.** Found while checking the fix above: arguments nested about 1,500 lists deep are valid JSON, were stored, and made the same three endpoints answer 500. `/mcp` now refuses a body nested more than 100 levels deep, the reviewer API shows a too-deep part of an old row as a short note, and an upstream reply nested that deeply is an invalid response instead of a 500.
+- [x] **Wrong blame for a request that was never sent.** `1e400` or `NaN` in an argument came back as "Upstream MCP server returned an invalid response" although nothing had left the proxy. These are now refused at the door, and the forwarder reports a request it cannot encode as that, not as a bad reply.
+
 ## Done the week of 2026-11-23
 
 - **Agent signatures:** with `ESCROW_AGENT_SIGNATURES=required` every `POST /mcp` must carry an HTTP Message Signature (RFC 9421, Ed25519) from a key registered for that agent. Unsigned, unknown, revoked, forged, altered, replayed and expired requests are refused, audited and alerted. `warn` records without refusing.
