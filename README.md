@@ -76,6 +76,7 @@ See **[DEPLOY.md](DEPLOY.md)** for Docker Compose, HTTPS, Fly.io and the operati
 | `MCP_UPSTREAM_TIMEOUT` | Seconds to wait for the upstream (default 30) |
 | `ESCROW_HOLD_TIMEOUT` | Seconds an action waits for review before auto-rejection (default 300) |
 | `ESCROW_HOLD_MODE` | `wait` (default): keep the agent's request open until a human decides. `async`: answer at once with "held as act_…"; the agent calls the `escrow_get_result` tool for the outcome. See [Client timeouts](#client-timeouts) |
+| `ESCROW_REJECTION_STYLE` | How a held call that will not run (rejected, or not reviewed in time) is reported in `wait` mode. `error` (default): a JSON-RPC error; most client libraries raise an exception. `tool_result`: a tool result marked `isError` with the reviewer's reason as text, so the model can read why and carry on. The call does not run either way |
 | `ESCROW_HEARTBEAT_SECONDS` | Wait mode: interval of progress heartbeats on streamed responses (default 15) |
 | `ESCROW_CORS_ORIGINS` | Comma-separated browser origins allowed to call the API (default: same origin; `localhost:3000` in dev) |
 | `ESCROW_AUTO_APPROVE` | `verbs` (default): tools on `always_allow`, or whose name starts with a read verb, run without review. `listed`: only tools on `always_allow` do; everything else is held. Use `listed` in production |

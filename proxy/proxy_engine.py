@@ -189,7 +189,13 @@ async def process_mcp_call(
             await asyncio.wait_for(event.wait(), timeout=timeout)
         except TimeoutError:
             if _expire(action_id, tool_name, timeout):
-                return _rpc_error(rpc_id, "Escrow Timeout: Action was not approved by human in time.")
+                return _not_run(
+                    rpc_id,
+                    action_id,
+                    "Escrow Timeout: Action was not approved by human in time.",
+                    f"NOT APPROVED IN TIME: no reviewer decided within {timeout:g} seconds. The action did not run.",
+                    f"Hold timed out after {timeout:g} seconds.",
+                )
             # A reviewer resolved it at the last moment; fall through and honour that.
     except asyncio.CancelledError:
         # Agent disconnected / server shutting down: don't leave it approvable.
@@ -206,8 +212,32 @@ async def process_mcp_call(
     if row.get("status") == "APPROVED":
         return await _execute(action_id, payload, forward_headers, tool_name, row.get("resolved_by"), ip_address)
 
-    rejection_reason = row.get("rejection_reason")
-    return _rpc_error(rpc_id, f"Action rejected by supervisor: {rejection_reason or 'No reason provided.'}")
+    why = row.get("rejection_reason") or "No reason provided."
+    return _not_run(
+        rpc_id,
+        action_id,
+        f"Action rejected by supervisor: {why}",
+        f"REJECTED by reviewer: {why}. The action did not run.",
+        why,
+    )
+
+
+def _not_run(rpc_id: Any, action_id: str, error_message: str, text: str, reason: str) -> dict:
+    """Tell the agent a held call will not run, in the configured style.
+
+    The tool result is always marked isError, so no client can take it for the tool's output.
+    """
+    if settings.rejection_style() != "tool_result":
+        return _rpc_error(rpc_id, error_message)
+    return {
+        "jsonrpc": "2.0",
+        "id": rpc_id,
+        "result": {
+            "content": [{"type": "text", "text": text}],
+            "structuredContent": {"status": "REJECTED", "action_id": action_id, "reason": reason},
+            "isError": True,
+        },
+    }
 
 
 def _expire(action_id: str, tool_name: str, timeout: float) -> bool:

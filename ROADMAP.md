@@ -1,6 +1,6 @@
 # AgentEscrow — Roadmap & Tracking
 
-_Last updated: 2026-12-05 (tried with the official MCP client and LangChain's adapters)_
+_Last updated: 2026-12-05 (a rejection can come back as a tool result)_
 
 ## Now
 
@@ -45,7 +45,7 @@ _Last updated: 2026-12-05 (tried with the official MCP client and LangChain's ad
   - [ ] **The signer program is not signed or notarized.** macOS and Windows will warn on first run until it is. No release has been published yet, so until the first one it has to be built from source.
   - [ ] **Key storage.** The private key is a file. An agent on a server should keep it in a key store that signs without giving the key out.
   - [x] **Tried with real MCP clients** (2026-12-06), unchanged and holding no key, pointed at the signer program in front of a proxy that requires signatures: the official MCP Python SDK (1.30 and 2.3) and LangChain's MCP adapters (0.3.2). Session handshake, tool list, a read, a risky call held and approved, a risky call rejected: all behaved. The same client sent straight to the proxy with only an API key was refused. The SDK 2 run is now an end-to-end test. No language model was involved: these are the client libraries an agent uses, driven by a script.
-  - [ ] **A rejection reaches the client as a protocol error.** The SDK and LangChain raise an exception, which can end an agent's run instead of letting the model read "rejected: reason" and carry on. Decide whether a rejection should instead come back as a tool result marked as an error.
+  - [x] **A rejection can come back as a tool result.** By default a rejection is a protocol error, so the SDK and LangChain raise an exception, which can end an agent's run. With `ESCROW_REJECTION_STYLE=tool_result` it is a tool result marked as an error with the reviewer's reason; checked with the official MCP client, which then carries on in the same session. The default is unchanged.
   - [ ] **Not yet tried with a model-driven agent** (Claude Code, Claude Desktop) or against a real MCP server.
 
 ## Done the week of 2026-11-16
