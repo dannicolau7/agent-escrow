@@ -61,7 +61,7 @@ Defined in `proxy/config.py` and `proxy/policies.yaml`:
 
 | Risk | Pattern | Category | Action |
 |------|---------|----------|--------|
-| LOW | A read verb (`get`, `list`, `search`, `read`, `describe`, `find`, …) as the first word, or after a listed namespace | READ | AUTO_APPROVE |
+| LOW | A read verb (`get`, `list`, `search`, `read`, `describe`, `find`, …) as the first word, or after a listed namespace, with no hold word anywhere in the name | READ | AUTO_APPROVE |
 | MEDIUM | words `send`, `update`, `write`, `push`, … | COMMUNICATION / GENERIC_WRITE | HOLD |
 | HIGH | words `refund`, `charge`, `transfer`, …; `exec`, `shell`, `kubectl`, …; `secret`, `token`, … | FINANCIAL / SYSTEM / SENSITIVE | HOLD |
 | CRITICAL | words `delete`, `drop`, `destroy`, … | DESTRUCTIVE | HOLD |

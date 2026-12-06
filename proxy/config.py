@@ -22,11 +22,27 @@ _DEFAULT_CHAIN_WORDS = ("and", "then", "or", "also", "plus")
 # much of it.  Real names are far shorter; this keeps regex work on agent-chosen text bounded.
 MAX_NAME_CHARS = 200
 
+# A name with any other character is never auto-approved by its name: a Cyrillic "е" in
+# "get_dеlete", a zero-width space or a trailing blank would otherwise split or hide a word.
+_NAME_CHARS = re.compile(r"[A-Za-z0-9_\-./:]+")
+
+# The last-word form ("storage_account_list") lets any unlisted word stand between the
+# namespace and the read verb, so it is kept short: every extra word is one more place for a
+# verb no list knows.  The longest such name in test_data/real_tool_names.json has 6 words
+# ("virtualdesktop_hostpool_host_user-list" has 5).
+MAX_TRAILING_FORM_WORDS = 6
+
+# Destructive, secret and code-running words at least this long are also found glued to
+# another word ("deleteall", "secretvalue", "autodelete").  Shorter ones ("key", "env",
+# "rm") would hit "monkey", "event" and "form".
+_GLUE_MIN_CHARS = 5
+
 _TOP_KEYS = {"version", "rules", "argument_rules", "always_hold", "always_allow", "default_action"}
 _RULES_KEYS = {
     "auto_approve_verbs",
     "auto_approve_prefixes",
     "read_namespaces",
+    "generic_namespaces",
     "trailing_read_verbs",
     "noun_read_verbs",
     "state_words",
@@ -58,14 +74,18 @@ class MutationRule:
             return True
         if self.pattern is None:
             return False
-        # Also try the name with its words joined by "_", so "executeSql" matches "execute_sql".
-        return bool(self.pattern.search(name) or self.pattern.search("_".join(words)))
+        # Also try the name with its words joined by "_", so "executeSql" matches
+        # "execute_sql", and again without digits, so "get_run2" matches "get_run".
+        joined = "_".join(words)
+        return bool(self.pattern.search(name) or self.pattern.search(joined) or self.pattern.search(_no_digits(joined)))
 
 
 @dataclass(frozen=True)
 class NamePolicy:
     read_verbs: frozenset[str]
     namespaces: frozenset[str]
+    # Namespaces that name no product ("api"): only "<namespace>_<read verb>_<noun…>" passes.
+    generic_namespaces: frozenset[str]
     trailing_verbs: frozenset[str]
     # Read verbs that are also nouns ("view", "count"): a name led by one is checked as
     # strictly as the last-word form, so "view_update" and "count_increment" are held.
@@ -73,6 +93,10 @@ class NamePolicy:
     state_words: frozenset[str]
     chain_words: frozenset[str]
     mutations: tuple[MutationRule, ...]
+    # Long words of the HIGH and CRITICAL `override_read` rules (deleting, secrets, running
+    # code), as (text, word): the text is looked for at the start or end of a longer word.  The milder lists are matched
+    # as whole words only: glued, they would hold "attachments", "connections", "fileshare".
+    glue_words: tuple[tuple[str, str], ...]
     # name -> (risk_level, category); None means "take it from the name rules".
     always_hold: dict[str, tuple[str | None, str | None]]
     # The words of each always_hold name -> that name, so "getNetworkRequest" and
@@ -170,6 +194,28 @@ def _compile_mutations(raw: Any) -> tuple[MutationRule, ...]:
     return tuple(rules)
 
 
+def _no_digits(joined: str) -> str:
+    """ "get_run2", "get_merge_v2_x" → "get_run", "get_merge_x": the words without versions."""
+    return "_".join(part for part in re.sub(r"v?[0-9]+", "", joined).split("_") if part)
+
+
+def _glue_words(mutations: tuple[MutationRule, ...]) -> tuple[tuple[str, str], ...]:
+    """(text to look for, the rule word it stands for), from the HIGH and CRITICAL
+    `override_read` rules.  A CRITICAL word ending in "e" is also looked for without it,
+    so "deleting", "deletion" and "removal" count as "delete" and "remove"."""
+    out: set[tuple[str, str]] = set()
+    for rule in mutations:
+        if not rule.override_read or RISK_ORDER[rule.risk_level] < RISK_ORDER["HIGH"]:
+            continue
+        for word in rule.words:
+            if len(word) < _GLUE_MIN_CHARS:
+                continue
+            out.add((word, word))
+            if rule.risk_level == "CRITICAL" and word.endswith("e"):
+                out.add((word[:-1], word))
+    return tuple(sorted(out))
+
+
 def _compile_always_hold(raw: Any) -> dict[str, tuple[str | None, str | None]]:
     if raw is None:
         return {}
@@ -223,6 +269,7 @@ def _compile_names(policies: dict[str, Any]) -> NamePolicy:
     trailing = _word_list(rules.get("trailing_read_verbs"), "rules.trailing_read_verbs")
     noun_verbs = _word_list(rules.get("noun_read_verbs"), "rules.noun_read_verbs")
     namespaces = _word_list(rules.get("read_namespaces"), "rules.read_namespaces")
+    generic = _word_list(rules.get("generic_namespaces"), "rules.generic_namespaces")
     state_words = _word_list(rules.get("state_words"), "rules.state_words")
     chain = rules.get("chain_words", list(_DEFAULT_CHAIN_WORDS))
     chain_words = _word_list(chain, "rules.chain_words")
@@ -244,6 +291,27 @@ def _compile_names(policies: dict[str, Any]) -> NamePolicy:
             "(the last-word rule is the narrower of the two)"
         )
 
+    # A namespace word is skipped when the name is read, so it must not be a word that
+    # would have held the name, or a read verb ("list_delete" with "list" as a namespace).
+    held_anywhere = set(chain_words) | set(state_words)
+    for rule in mutations:
+        if rule.override_read:
+            held_anywhere |= rule.words
+    clash = sorted(namespaces & held_anywhere)
+    if clash:
+        raise PolicyError(
+            f"rules.read_namespaces: {clash} listed as a namespace and also as a state, chain or "
+            "`override_read` mutation word; the namespace would hide the word that holds the name"
+        )
+    clash = sorted(namespaces & verbs)
+    if clash:
+        raise PolicyError(f"rules.read_namespaces: {clash} listed as a namespace and also as a read verb")
+    if generic - namespaces:
+        raise PolicyError(
+            f"rules.generic_namespaces: {sorted(generic - namespaces)} must also be in read_namespaces "
+            "(the list only makes a namespace stricter)"
+        )
+
     if noun_verbs - verbs:
         raise PolicyError(
             f"rules.noun_read_verbs: {sorted(noun_verbs - verbs)} must also be in auto_approve_verbs "
@@ -257,17 +325,36 @@ def _compile_names(policies: dict[str, Any]) -> NamePolicy:
     both = sorted(set(allow_raw) & set(always_hold))
     if both:
         raise PolicyError(f"{both} listed in both always_hold and always_allow; decide which one is meant")
+    # The same words written another way ("getReport" for "get_report") are held like the
+    # always_hold entry, so the two lists, or two entries with different labels, contradict.
+    hold_words: dict[tuple[str, ...], str] = {}
+    for name in always_hold:
+        words = tuple(tokenize(name))
+        if not words:
+            continue
+        first = hold_words.setdefault(words, name)
+        if first != name and always_hold[first] != always_hold[name]:
+            raise PolicyError(f"always_hold: {first!r} and {name!r} are the same words with different labels; keep one")
+    for name in allow_raw:
+        held_as = hold_words.get(tuple(tokenize(name)))
+        if held_as is not None:
+            raise PolicyError(
+                f"always_allow: {name!r} is the same words as always_hold entry {held_as!r}, which "
+                "holds it; decide which one is meant"
+            )
 
     return NamePolicy(
         read_verbs=frozenset(verbs),
         namespaces=namespaces,
+        generic_namespaces=generic,
         trailing_verbs=trailing,
         noun_verbs=noun_verbs,
         state_words=state_words,
         chain_words=chain_words,
         mutations=mutations,
+        glue_words=_glue_words(mutations),
         always_hold=always_hold,
-        always_hold_words={tuple(words): name for name in always_hold if (words := tokenize(name))},
+        always_hold_words=hold_words,
         always_allow=frozenset(allow_raw),
     )
 
@@ -320,16 +407,22 @@ def tokenize(tool_name: str) -> list[str]:
 #      A name made of the same words as an entry ("getNetworkRequest" for
 #      "get_network_request") is held like the entry.
 #   2. always_allow list  → AUTO_APPROVE/LOW/READ
-#   3. Reads by name (skipped when ESCROW_AUTO_APPROVE=listed).  The name has
-#      no chaining word ("and", "then", …), no `override_read` rule matches
-#      any of its words, and one of:
+#   3. Reads by name (skipped when ESCROW_AUTO_APPROVE=listed).  The name is
+#      made of ASCII letters, digits and _ - . / : only, has no chaining word
+#      ("and", "then", …) and no state word ("export", "reboot", …), no
+#      `override_read` rule matches any of its words, and one of:
 #        a. its FIRST word is a read verb                    get_user
 #        b. its first word is a listed namespace and the
 #           SECOND word is a read verb                       jira_get_issue
+#           (behind a generic namespace such as "api", only
+#           with something after the verb: API-get-user)
 #        c. its first word is a listed namespace, its LAST
-#           word is a trailing read verb, and no mutation
-#           or state word comes after the namespace          storage_account_list
-#      A read verb anywhere else never counts.  When the read verb in a or b
+#           word is a trailing read verb, no mutation word
+#           of any kind comes after the namespace, and it
+#           has at most MAX_TRAILING_FORM_WORDS words        storage_account_list
+#      A read verb anywhere else never counts.  Hold words are looked for in
+#      the words of the name and also behind digits, versions and changes of
+#      case, and the worst ones glued to other words (_all_words).  When the read verb in a or b
 #      is also a noun (`noun_read_verbs`: "view", "count", "show"), the rest of
 #      the name is checked as strictly as in c ("view_update" is held).
 #   4. rules.mutations    → HOLD with the risk/category of the matching rule
@@ -373,37 +466,70 @@ def classify_tool_call(tool_name: str, arguments: Any = None) -> dict[str, str]:
     return result
 
 
-def _reads_by_name(p: NamePolicy, words: list[str], word_set: set[str], matching: list[MutationRule]) -> bool:
+def _all_words(p: NamePolicy, name: str, words: list[str]) -> set[str]:
+    """Every word a hold rule should see in the name: `words`, plus the pieces that a
+    stricter split finds, plus long hold words glued to something else.
+
+    "get_delete2" and "list2delete" hide "delete" behind a digit, "get_DELETEuser" behind a
+    change of case, "kv_deletev2_get" behind a version, "get_deleteall" by leaving out the
+    separator.  These extra words can only hold a name; which FORM the name has is still
+    read from `words` alone (so "d1_list_databases" keeps its namespace "d1").
+    """
+    found = set(words)
+    for part in re.split(r"[^A-Za-z0-9]+", name):
+        found.update(piece.lower() for piece in re.findall(r"[A-Z][a-z]+|[A-Z]+|[a-z]+|[0-9]+", part))
+        # "deletev2", "deleteV10": drop the version, keep the word.
+        found.update(re.findall(r"[a-z]+", re.sub(r"v?[0-9]+", " ", part.lower())))
+    # The namespace is a product name ("azurebackup"), not a place to look for "backup".
+    skip = words[0] if words and words[0] in p.namespaces else None
+    for word in [w for w in found if w != skip and len(w) > _GLUE_MIN_CHARS]:
+        for glue, held in p.glue_words:
+            # At the end only behind two letters or more: "autodelete", not "preset".
+            if word.startswith(glue) or (word.endswith(glue) and len(word) - len(glue) >= 2):
+                found.add(held)
+    return found
+
+
+def _reads_by_name(
+    p: NamePolicy, name: str, words: list[str], word_set: set[str], matching: list[MutationRule]
+) -> bool:
     """Step 3: does the name alone say this is a plain read?"""
-    if not words or p.chain_words & word_set:
+    if not words or not _NAME_CHARS.fullmatch(name):
         return False
-    # A destructive, secret or state-changing word anywhere holds the call, whatever
-    # the name starts with ("get_user_delete", "jira_get_token", "kv_get_set").
+    # A chaining word, or a word that changes state, anywhere holds the call, whatever
+    # the name starts with ("get_and_delete", "get_export", "jira_get_download").
+    if p.chain_words & word_set or p.state_words & word_set:
+        return False
+    # So does a destructive, secret or writing word ("get_user_delete", "jira_get_token").
     if any(rule.override_read for rule in matching):
         return False
     if words[0] in p.read_verbs:
-        return words[0] not in p.noun_verbs or _nothing_but_nouns(p, words[1:], matching)
+        return words[0] not in p.noun_verbs or _nothing_but_nouns(p, words, 1, word_set, matching)
     # Past this point the first word must be a namespace the operator listed.
     if len(words) < 2 or words[0] not in p.namespaces:
         return False
-    rest = words[1:]
-    if rest[0] in p.read_verbs:
-        return rest[0] not in p.noun_verbs or _nothing_but_nouns(p, rest[1:], matching)
+    if words[1] in p.read_verbs:
+        if words[0] in p.generic_namespaces and len(words) < 3:
+            return False  # "api_get": a read of nothing in particular
+        return words[1] not in p.noun_verbs or _nothing_but_nouns(p, words, 2, word_set, matching)
     # Last word is a read verb ("storage_account_list").  The words in between could be
-    # anything, so this form is the strictest: a mutation rule of any kind, or a state
-    # word, after the namespace holds the call ("slack_mark_read", "kv_lock_get").
-    if rest[-1] not in p.trailing_verbs:
+    # anything, so this form is the strictest: a mutation rule of any kind after the
+    # namespace holds the call ("storage_message_post_list"), and the name must be short.
+    if words[-1] not in p.trailing_verbs or words[0] in p.generic_namespaces:
         return False
-    return _nothing_but_nouns(p, rest, matching)
+    if len(words) > MAX_TRAILING_FORM_WORDS:
+        return False
+    return _nothing_but_nouns(p, words, 1, word_set, matching)
 
 
-def _nothing_but_nouns(p: NamePolicy, rest: list[str], matching: list[MutationRule]) -> bool:
-    """The strict check: no state word and no mutation rule of any kind in these words."""
-    rest_set = set(rest)
-    if p.state_words & rest_set:
-        return False
+def _nothing_but_nouns(
+    p: NamePolicy, words: list[str], skip: int, word_set: set[str], matching: list[MutationRule]
+) -> bool:
+    """The strict check: no mutation rule of any kind matches after the first `skip` words
+    (the namespace and the read verb, which may be mutation words themselves: "subscription")."""
+    rest = (word_set - set(words[:skip])) | set(words[skip:])
     for rule in p.mutations:
-        if rule.words & rest_set or (rule.pattern is not None and rule in matching):
+        if rule.words & rest or (rule.pattern is not None and rule in matching):
             return False
     return True
 
@@ -424,7 +550,7 @@ def _classify_name(tool_name: str) -> dict[str, str]:
     short_enough = len(tool_name) <= MAX_NAME_CHARS
     name = tool_name[:MAX_NAME_CHARS]
     words = tokenize(name)
-    word_set = set(words)
+    word_set = _all_words(p, name, words)
 
     matching = [rule for rule in p.mutations if rule.matches(name, words, word_set)]
     risk, category = _DEFAULT_HOLD
@@ -446,7 +572,7 @@ def _classify_name(tool_name: str) -> dict[str, str]:
     #    `always_allow` runs without a person, and a tool's name is never taken as proof
     #    of what it does.
     reads_by_name = settings.auto_approve_mode() == "verbs"
-    if reads_by_name and short_enough and _reads_by_name(p, words, word_set, matching):
+    if reads_by_name and short_enough and _reads_by_name(p, name, words, word_set, matching):
         return {"action": "AUTO_APPROVE", "risk_level": "LOW", "category": "READ"}
 
     # 4. Mutation rules, 5. default

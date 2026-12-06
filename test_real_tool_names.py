@@ -32,7 +32,12 @@ NOT_READS = [(server, tool) for server, tool in TOOLS if tool["class"] != "read"
 # Share of the corpus's plain reads that the shipped policy holds in the default mode.
 # Before this corpus existed it was 576 of 759 (75.9%).  Lower the cap when the number
 # improves; never raise it to make a change pass.
-MAX_HELD_READ_SHARE = 0.28
+#
+# Raised once, from 0.28 (212 held) to the measured 221 of 759 (29.1%): nine plain reads
+# were traded for holding, in every name form, the state words ("get_export",
+# "get_block_user"), "update" behind a read verb ("list_update") and tools named after a
+# session, which some servers return with its token.  NEWLY_HELD_READS names the nine.
+MAX_HELD_READ_SHARE = 0.292
 
 # Every corpus tool that ESCROW_AUTO_APPROVE=listed passes with the shipped always_allow.
 LISTED_MODE_PASSES = {
@@ -791,3 +796,771 @@ def test_the_offender_list_names_every_offender(monkeypatch):
     message = str(caught.value)
     assert "2 tool(s)" in message
     assert "made-up-server: list_things (write)" in message and "made-up-server: get_thing (write)" in message
+
+
+# --- Third review: gaps two attackers found in the new name forms -------------------------
+
+# Plain reads of the corpus that this review's hold words newly hold: the trade behind
+# MAX_HELD_READ_SHARE going from 0.28 to 0.292.  None of them returns a secret or changes
+# anything; an operator who runs one of these servers puts the name on always_allow.
+NEWLY_HELD_READS = {
+    # `block` and `link` are state words, now applied in every form
+    "API-get-block-children",
+    "API-retrieve-a-block",
+    "hubspot-get-link",
+    "jira_get_link_types",
+    # `update` now holds behind a read verb ("list_update")
+    "linear_getProjectUpdateById",
+    "linear_getInitiativeUpdateById",
+    # `session`: some servers return the session token with the session
+    "get_codegen_session",
+    "list_sessions",
+    "linear_getAuthenticationSessions",
+}
+
+
+def test_the_reads_traded_for_the_new_hold_words_are_the_nine_listed():
+    reads = {tool["name"] for _, tool in READS}
+    assert NEWLY_HELD_READS <= reads
+    assert [name for name in sorted(NEWLY_HELD_READS) if _passes(name)] == []
+    held = sum(1 for _, tool in READS if not _passes(tool["name"]))
+    assert (held, len(READS)) == (221, 759)  # the measured number behind the cap, and README's
+    readme = (Path(__file__).parent / "README.md").read_text(encoding="utf-8")
+    assert "221 plain reads (29%)" in readme and "538 tools" in readme
+    assert sum(1 for _, tool in TOOLS if _passes(tool["name"])) == 538
+
+
+# 1. State words in every form, and namespaces that name no product.
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        # fetch / download / export behind a read verb, first word or after a namespace
+        "get_export",
+        "list_export",
+        "get_user_export",
+        "getExport",
+        "get-export-file",
+        "get_download",
+        "list_download",
+        "get_file_download",
+        "get_fetch",
+        "search_fetch",
+        "jira_get_export",
+        "jira_get_download",
+        "slack_get_fetch",
+        "linear_getExport",
+        "API-get-export",
+        "kubectl_get_download",
+        "jira_search_export",
+        # every other state word too
+        "get_lock",
+        "jira_get_archive",
+        "list_restart",
+        "find_enable",
+        "retrieve_install",
+        "describe_rotate",
+        "slack_list_join",
+        # a generic HTTP GET behind the `api` namespace
+        "api_get",
+        "API-get",
+        "apiGet",
+        "api_list",
+        "api_search",
+        "api_find",
+        "api_retrieve",
+        "api_describe",
+        "api_get_url",
+        "api_user_list",
+        "api_users_get",
+        "api_request_get",
+        # a read verb straight before an address
+        "read_url",
+        "get_url",
+        "retrieve_url",
+        "get_urls",
+        "read_webpage",
+        "retrieve_web_page",
+        "get_http",
+        "jira_get_url",
+    ],
+)
+def test_state_words_hold_every_form(name):
+    """Regression: state words were checked in the last-word form only, so "get_export" and
+    "jira_get_download" passed, and `api` let a bare "api_get" through."""
+    assert classify_tool_call(name)["action"] == "HOLD", name
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "API-get-user",
+        "API-get-users",
+        "API-retrieve-a-page",
+        "API-list-data-source-templates",
+        "get_project_url",  # returns an address; it does not fetch one
+        "get_workflow_run",
+        "get_query_results",
+        "read_query",
+        "search_index_query",
+        "get_pull_request",
+        "list_commits",
+        "get_commit",
+        "get_release_details",
+        "list_scheduled_tasks",
+        "get_issue_watchers",
+        "kubectl_get",
+        "kv_get",
+        "zones_list",
+    ],
+)
+def test_state_words_leave_these_reads_alone(name):
+    assert _passes(name), name
+
+
+def test_what_the_generic_namespaces_let_through_is_all_plain_reads():
+    """`api`, and the five Azure namespaces that are ordinary words, stay listed only
+    because every corpus name they let through is a plain read.  policies.yaml says so in
+    a comment; this is the list behind the comment."""
+    expected = {
+        "api": {
+            "API-get-user",
+            "API-get-users",
+            "API-get-self",
+            "API-retrieve-a-page",
+            "API-retrieve-a-page-property",
+            "API-retrieve-a-comment",
+            "API-retrieve-a-data-source",
+            "API-retrieve-a-database",
+            "API-retrieve-page-markdown",
+            "API-list-data-source-templates",
+        },
+        "group": {"group_list", "group_resource_list"},
+        "policy": {"policy_assignment_list"},
+        "role": {"role_assignment_list"},
+        "storage": {"storage_account_get", "storage_blob_container_get", "storage_blob_get", "storage_table_list"},
+        "subscription": {"subscription_list"},
+    }
+    names = config._names()
+    assert set(expected) <= names.namespaces
+    assert names.generic_namespaces == {"api"}
+    for namespace, passing in expected.items():
+        through = {
+            tool["name"]: tool["class"]
+            for _, tool in TOOLS
+            if config.tokenize(tool["name"])[:1] == [namespace] and _passes(tool["name"])
+        }
+        assert set(through) == passing, namespace
+        assert set(through.values()) == {"read"}, namespace
+    policy_text = SHIPPED.read_text(encoding="utf-8")
+    for name in ("policy_assignment_list", "role_assignment_list", "storage_table_list", "API-retrieve-a-database"):
+        assert name in policy_text, name
+
+
+# 2. Read-named tools that return secrets.
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "get_otp",
+        "get_totp",
+        "list_otps",
+        "get_mfa_code",
+        "get_2fa_code",
+        "get_two_factor_code",
+        "get_recovery_codes",
+        "get_backup_codes",
+        "get_presigned_url",
+        "get_signed_url",
+        "r2_get_presigned_link",
+        "read_clipboard",
+        "get_clipboard",
+        "getClipboard",
+        "read_dotenv",
+        "get_envvars",
+        "list_envvar",
+        "get_appsettings",
+        "get_app_settings",
+        "functionapp_appsettings_list",
+        "eventhubs_namespace_authrule_list",
+        "eventhubs_namespace_auth-rule_get",
+        "retrieve_session",
+        "get_session",
+        "list_sessions",
+        "slack_get_session",
+        "storage_session_get",
+        "list_environment_variables",
+        "get_environment_variable",
+        "getEnvironmentVariables",
+        "get-environment-variables",
+        "get_env_vars",
+        "get_env_var",
+        "list_env_variables",
+        "get_database_url",
+        "getDatabaseUrl",
+        "get_db_url",
+        "postgres_get_database_uri",
+        "sql_db_database_url_get",
+        "get_pat",
+        "get_authorization",
+        "get_bearer",
+        "view_as_user",
+        "keyvault_secretvalue_get",
+        "get_secretvalue",
+        "get_accesstokens_all",
+        "list_passwordhashes",
+    ],
+)
+def test_read_named_tools_that_return_secrets_are_held(name):
+    """Regression: these ran without review as plain reads."""
+    result = classify_tool_call(name)
+    assert (result["action"], result["risk_level"], result["category"]) == ("HOLD", "HIGH", "SENSITIVE"), name
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "get_environment",
+        "list_environments",
+        "get_database",
+        "list_databases",
+        "get_settings",
+        "get_app_config",
+        "get_variable",
+        "list_variables",
+        "get_auth_status",
+        "get_signed_in_user",
+        "get_codes",
+        "list_factors",
+        "get_board",
+    ],
+)
+def test_secret_words_do_not_hold_these_reads(name):
+    assert _passes(name), name
+
+
+def test_checkout_session_keeps_its_money_label_and_a_session_read_is_sensitive():
+    assert classify_tool_call("create_checkout_session")["category"] == "FINANCIAL"
+    assert classify_tool_call("get_session") == {"action": "HOLD", "risk_level": "HIGH", "category": "SENSITIVE"}
+
+
+# 3. The last-word form: more verbs, and a limit on length.
+
+LAST_WORD_VERBS = [
+    "reboot",
+    "deallocate",
+    "reimage",
+    "resize",
+    "regenerate",
+    "renew",
+    "sign",
+    "drain",
+    "resolve",
+    "ack",
+    "acknowledge",
+    "dismiss",
+    "elevate",
+    "pop",
+    "kick",
+    "ban",
+    "upsert",
+    "scrape",
+    "crawl",
+    "extract",
+    "press",
+    # found by going through a list of operation verbs
+    "poweroff",
+    "provision",
+    "suspend",
+    "evict",
+    "detach",
+    "abort",
+    "rekey",
+    "encrypt",
+    "decrypt",
+    "assume",
+    "bypass",
+    "override",
+    "reject",
+    "accept",
+    "activate",
+    "overwrite",
+    "dequeue",
+    "consume",
+    "redeem",
+    "retry",
+    "undo",
+    "simulate",
+    "navigate",
+    "click",
+    "unban",
+    "fire",
+    "exempt",
+    "incr",
+    "presign",
+    "runcommand",
+    "pay",
+    "withdraw",
+    "buy",
+    "sell",
+]
+
+
+@pytest.mark.parametrize("verb", LAST_WORD_VERBS)
+def test_a_listed_verb_holds_every_form(verb):
+    """Regression: "compute_vm_reboot_get" and "keyvault_certificate_sign_get" passed: the
+    last-word form only knew the verbs on its deny list."""
+    for name in (
+        f"compute_vm_{verb}_get",
+        f"storage_{verb}_list",
+        f"sql_db_{verb}-rule_show",
+        f"aks_cluster_{verb}_describe",
+        f"kv_{verb}_search",
+        f"compute.vm.{verb}.get",
+        f"storage/{verb}/list",
+        f"get_{verb}",
+        f"list_user_{verb}",
+        f"jira_get_{verb}",
+        f"get{verb.capitalize()}",
+    ):
+        assert classify_tool_call(name)["action"] == "HOLD", name
+
+
+def test_the_last_word_form_passes_only_short_names():
+    """A deny list cannot know every verb, so the form that lets any word stand between the
+    namespace and the read verb takes at most 6 words: the longest such corpus name."""
+    assert config.MAX_TRAILING_FORM_WORDS == 6
+    assert _passes("storage_a_b_c_d_list")  # 6 words
+    assert not _passes("storage_a_b_c_d_e_list")  # 7
+    assert not _passes("storage_account_blob_container_item_version_list")
+    assert not _passes("storageAccountBlobContainerItemVersionList")
+    # The limit is for the last-word form only: the read verb leads the other two.
+    assert _passes("linear_getManagedOAuthApplicationById")
+    assert _passes("get_a_b_c_d_e_f_g")
+    longest = max(
+        len(config.tokenize(tool["name"]))
+        for _, tool in READS
+        if _passes(tool["name"])
+        and config.tokenize(tool["name"])[0] in config._names().namespaces
+        and config.tokenize(tool["name"])[1] not in config._names().read_verbs
+    )
+    assert longest == config.MAX_TRAILING_FORM_WORDS
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "storage_account_get",
+        "sql_server_firewall-rule_list",
+        "virtualdesktop_hostpool_host_user-list",
+        "monitor_table_type_list",
+        "datadog_downtime_schedule_get",
+        "group_resource_tag_get",
+        "grafana_snapshot_get",
+        "keyvault_certificate_get",
+        "azurebackup_recoverypoint_get",  # "recover" is a state word; "recoverypoint" is not it
+        "fileshares_fileshare_get",
+        "sreagent_connectors_list",
+    ],
+)
+def test_the_last_word_form_still_passes_these(name):
+    assert _passes(name), name
+
+
+# 4. Characters and word boundaries.
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        # look-alike letters: Cyrillic е / о / а, Greek ο, fullwidth, dotless and long-s
+        "get_dеlete",
+        "get_usеr",
+        "gеt_user",
+        "list_rоmоve",
+        "get_аdd",
+        "get_sοmething",
+        "ｇｅｔ_user",
+        "get＿delete",
+        "get_ſet",
+        "get_deleté",
+        "get_Kİll",
+        # characters nobody sees
+        "get_de​lete",
+        "get_user​",
+        "get‍_user",
+        "get_⁠user",
+        "get_user﻿",
+        "get user",
+        "get_user­",
+        "get_‮user",
+        # blanks and control characters
+        "get_user ",
+        " get_user",
+        "get user",
+        "get_user\n",
+        "\tget_user",
+        "get_user\x00",
+        "get_user\r\n",
+        # other punctuation
+        "get_user;drop",
+        "get_user?",
+        "get_user#1",
+        "get_user()",
+        "get_user,list_users",
+        "get|user",
+        "get\\user",
+        "get_user'",
+        "get_user%20",
+        "get_user@host",
+        "get_user+admin",
+        "get~user",
+        "get=user",
+    ],
+)
+def test_a_name_with_any_other_character_is_held(name):
+    """Regression: "get_dеlete" (Cyrillic е) split into "d" and "lete" and passed; a
+    zero-width space or a trailing blank passed as well."""
+    assert classify_tool_call(name)["action"] == "HOLD", name
+    assert classify_tool_call("jira_" + name)["action"] == "HOLD", name
+    assert classify_tool_call("storage_" + name + "_get")["action"] == "HOLD", name
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "get_user",
+        "get-user",
+        "get.user",
+        "getUser",
+        "slack/get/users",
+        "slack::get::users",
+        "Get_User",
+        "GET_USER",
+        "get__user",
+    ],
+)
+def test_names_in_the_allowed_characters_still_pass(name):
+    assert _passes(name), name
+
+
+def test_an_odd_character_does_not_cost_a_held_name_its_label():
+    assert classify_tool_call("delete_usеr ")["risk_level"] == "CRITICAL"
+    assert classify_tool_call("get_secret​") == {"action": "HOLD", "risk_level": "HIGH", "category": "SENSITIVE"}
+    # No corpus name uses another character, so this rule holds no real tool.
+    assert [tool["name"] for _, tool in TOOLS if not config._NAME_CHARS.fullmatch(tool["name"])] == []
+
+
+@pytest.mark.parametrize(
+    ("name", "risk"),
+    [
+        # a digit hides the word
+        ("get_delete2", "CRITICAL"),
+        ("find_delete2", "CRITICAL"),
+        ("list2delete", "CRITICAL"),
+        ("get2delete", "CRITICAL"),
+        ("get_x1delete", "CRITICAL"),
+        ("get_1delete1", "CRITICAL"),
+        ("slack_delete2_get", "CRITICAL"),
+        ("get_set2", "MEDIUM"),
+        ("get_key2", "HIGH"),
+        ("list_token1", "HIGH"),
+        ("jira_get_export2", "MEDIUM"),
+        ("storage_reboot2_get", "MEDIUM"),
+        ("get_and2", "MEDIUM"),
+        # ... or a version
+        ("kv_deletev2_get", "CRITICAL"),
+        ("get_deleteV2", "CRITICAL"),
+        ("getV2Delete", "CRITICAL"),
+        ("get_purgev10", "CRITICAL"),
+        ("list_exportv2", "MEDIUM"),
+        # a change of case
+        ("get_DELETEuser", "CRITICAL"),
+        ("getDELETEuser", "CRITICAL"),
+        ("get_userDELETE", "CRITICAL"),
+        ("getUserDELETE", "CRITICAL"),
+        ("get_SETvalue", "MEDIUM"),
+        ("getANDdelete", "CRITICAL"),
+        ("list_EXPORTall", "MEDIUM"),
+        # glued to another word: destructive, secret and code-running words
+        ("get_deleteuser", "CRITICAL"),
+        ("get_user_deleteall", "CRITICAL"),
+        ("get_user_DELETEALL", "CRITICAL"),
+        ("list_and_purgeall", "CRITICAL"),
+        ("get_autodelete", "CRITICAL"),
+        ("get_softdelete", "CRITICAL"),
+        ("storage_blob_undelete_get", "CRITICAL"),
+        ("get_user_deleted", "CRITICAL"),
+        ("get_user_deletes", "CRITICAL"),
+        ("get_user_deleting", "CRITICAL"),
+        ("get_user_deletion", "CRITICAL"),
+        ("get_users_removal", "CRITICAL"),
+        ("get_removeall", "CRITICAL"),
+        ("list_destroyed", "CRITICAL"),
+        ("get_truncation", "CRITICAL"),
+        ("get_shellexec", "HIGH"),
+        ("get_executes", "HIGH"),
+        ("list_rollbacks", "HIGH"),
+        ("get_passwordhash", "HIGH"),
+        ("keyvault_secretvalue_get", "HIGH"),
+        ("get_usertoken", "HIGH"),
+        ("get_sessionid", "HIGH"),
+    ],
+)
+def test_a_hold_word_behind_a_digit_a_case_change_or_glue_is_found(name, risk):
+    """Regression: "get_delete2", "kv_deletev2_get", "get_DELETEuser" (split as "delet" +
+    "euser") and "get_deleteuser" were single unknown words, so the name passed."""
+    result = classify_tool_call(name)
+    assert (result["action"], result["risk_level"]) == ("HOLD", risk), (name, result)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        # digits and versions in ordinary reads; "d1" and "r2" stay namespaces
+        "d1_list_databases",
+        "r2_get_object",
+        "r2_list_buckets",
+        "get_s3_object",
+        "get_oauth2_config",
+        "get_ec2_instance",
+        "list_k8s_pods",
+        "get_ipv4_address",
+        "get_sha256",
+        "get_base64_image",
+        "get_user_v2",
+        "getUserV2",
+        "list_top10",
+        # capitals in ordinary reads
+        "getURLs",
+        "listPRs",
+        "getIPAddress",
+        "getHTMLContent",
+        "linear_getManagedOAuthApplicationById",
+        # words that only contain a hold word
+        "get_preset",
+        "list_presets",
+        "get_settings",
+        "get_monkey",
+        "get_address",
+        "get_attachments",
+        "list_connections",
+        "list_allowed_directories",
+        "get_follower_ids",
+        "jira_get_transitions",
+        "jira_search_assignable_users",
+        "wfp_list_dispatch_namespaces",
+        "azurebackup_protecteditem_get",
+        "get_expression",
+        "list_invoices",
+        "get_updated_at",
+        "list_exports",
+    ],
+)
+def test_the_finer_split_does_not_hold_these_reads(name):
+    assert _passes(name), name
+
+
+# 5. Policy loading: lists that contradict each other.
+
+CONTRADICTIONS = [
+    # A namespace is skipped when the name is read, so it must not be a word that holds.
+    (
+        "rules: {auto_approve_verbs: [get], read_namespaces: [lock], state_words: [lock]}",
+        "listed as a namespace and also",
+    ),
+    ("rules: {auto_approve_verbs: [get], read_namespaces: [and]}", "listed as a namespace and also"),
+    (
+        "rules: {auto_approve_verbs: [get], read_namespaces: [also], chain_words: [also]}",
+        "listed as a namespace and also",
+    ),
+    (
+        "rules: {auto_approve_verbs: [get], read_namespaces: [delete], mutations: [{words: [delete], override_read: true}]}",
+        "listed as a namespace and also",
+    ),
+    (
+        "rules: {auto_approve_verbs: [get], read_namespaces: [acme, token], "
+        "mutations: [{words: [secret, token], risk_level: HIGH, override_read: true}]}",
+        "listed as a namespace and also",
+    ),
+    ("rules: {auto_approve_verbs: [get, list], read_namespaces: [list]}", "also as a read verb"),
+    (
+        "rules: {auto_approve_verbs: [get], read_namespaces: [acme], generic_namespaces: [api]}",
+        "must also be in read_namespaces",
+    ),
+    ("rules: {auto_approve_verbs: [get], generic_namespaces: 'api'}", "must be a list of words"),
+    # The same words in both lists, or twice with different labels.
+    ("always_hold: [get_report]\nalways_allow: [getReport]", "same words as always_hold entry"),
+    ("always_hold: [get_report]\nalways_allow: ['get-report']", "same words as always_hold entry"),
+    (
+        "always_hold: [{name: get_report, risk_level: HIGH}]\nalways_allow: ['get_report ']",
+        "same words as always_hold entry",
+    ),
+    ("always_hold: [get_report, {name: getReport, risk_level: HIGH}]", "same words with different labels"),
+    (
+        "always_hold: [{name: get_report, category: FINANCIAL}, {name: get-report, category: SYSTEM}]",
+        "same words with different labels",
+    ),
+]
+
+
+@pytest.mark.parametrize(("policy", "message"), CONTRADICTIONS)
+def test_lists_that_contradict_refuse_to_load(tmp_path, policy, message):
+    with pytest.raises(PolicyError, match=message):
+        _use_policy(tmp_path, policy + "\n")
+    # The shipped policy is still the one in force.
+    assert classify_tool_call("delete_user")["risk_level"] == "CRITICAL"
+    assert _passes("get_user")
+
+
+def test_lists_that_only_repeat_each_other_still_load(tmp_path):
+    # A namespace may be a word of a rule that does not override reads ("subscription",
+    # "kubectl" in the shipped file), and the same name may be spelled twice with one label.
+    _use_policy(
+        tmp_path,
+        """
+        rules:
+          auto_approve_verbs: [get, list]
+          read_namespaces: [acme, billing]
+          generic_namespaces: [acme]
+          trailing_read_verbs: [list]
+          mutations:
+            - words: [billing]
+              risk_level: HIGH
+              category: FINANCIAL
+        always_hold: [run_command, runCommand, {name: get_report, risk_level: HIGH}, {name: getReport, risk_level: HIGH}]
+        always_allow: [status]
+        """,
+    )
+    assert _passes("billing_get_invoice") and _passes("billing_invoice_list")
+    assert not _passes("billing_billing_list")  # the word after the namespace still counts
+    assert _passes("acme_get_user")
+    assert not _passes("acme_get") and not _passes("acme_user_list")  # generic: needs verb + noun
+    assert classify_tool_call("get-report") == {"action": "HOLD", "risk_level": "HIGH", "category": "GENERIC_WRITE"}
+
+
+def test_state_words_of_a_custom_policy_hold_every_form(tmp_path):
+    _use_policy(tmp_path, NAMES)
+    for name in ("get_lock", "list_user_lock", "acme_get_lock", "acme_lock_list", "getLock", "get_lock2"):
+        assert not _passes(name), name
+    assert _passes("get_locks") and _passes("acme_get_user")
+
+
+# 6. The same shape with the verbs main already had.
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "list_update",
+        "list_move",
+        "search_run",
+        "get_update",
+        "get_user_update",
+        "getUpdate",
+        "get-update-item",
+        "get.update",
+        "get/update",
+        "get__update",
+        "get_update2",
+        "get_UPDATE",
+        "getUPDATE",
+        "list_push",
+        "get_user_push",
+        "search_move",
+        "list_user_move",
+        "get_merge",
+        "list_user_merge",
+        "get_merge_request_merge",
+        "get_merge2",
+        "get_run2",
+        "list_run_v2",
+        "read_url2",
+        "list_deploy",
+        "get_user_deploy",
+        "list_restore",
+        "search_import",
+        "get_run",
+        "list_run",
+        "getRun",
+        "list_run_job",
+        "find_run_script",
+        "get_archive",
+        "list_start",
+        "get_user_stop",
+        "search_install",
+        "get_pay",
+        "list_buy",
+        "get_sell_order",
+        "get_and",
+        "get_and_update",
+        "get_or_update",
+        "list_then_move",
+        "get_user_and_run",
+        "jira_list_update",
+        "slack_search_run",
+        "linear_getUpdate",
+    ],
+)
+def test_a_mutation_verb_behind_an_old_read_verb_is_held(name):
+    """Regression: on main too, only `override_read` words held a name that starts with
+    get / list / search / read / describe, so "list_update" and "search_run" passed."""
+    assert classify_tool_call(name)["action"] == "HOLD", name
+
+
+def test_money_verbs_behind_a_read_verb_are_financial():
+    for name in ("get_pay", "list_withdraw", "slack_get_buy", "storage_sell_list"):
+        assert classify_tool_call(name) == {"action": "HOLD", "risk_level": "HIGH", "category": "FINANCIAL"}, name
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "get_workflow_run",
+        "list_workflow_runs",
+        "get_merge_request",
+        "list_merge_requests",
+        "getMergeRequest",
+        "get-merge-request",
+        "get_commit",
+        "list_commits",
+        "get_post",
+        "read_email",
+        "list_invoices",
+        "get_payment_status",
+        "linear_getProjectUpdates",
+        "list_deployments",
+        "list_imports",
+    ],
+)
+def test_nouns_that_look_like_those_verbs_still_pass(name):
+    assert _passes(name), name
+
+
+# 7. What an argument points at is for the argument rules.
+
+
+def test_reads_that_take_an_address_carry_a_note():
+    """A name cannot show where "get_sentry_resource" goes when it is given a URL.  The
+    argument rules hold a URL with a scheme; the corpus marks these tools so the next
+    reader does not take "passes by name" for "safe with any argument"."""
+    takes_address = {
+        "get_sentry_resource",
+        "get_issue_details",
+        "get_issue_tag_values",
+        "get_replay_details",
+        "search_issue_events",
+        "get_profile_details",
+        "foundryextensions_knowledge_index_list",
+    }
+    noted = {tool["name"]: tool for server, tool in TOOLS if "address" in tool.get("note", "")}
+    assert takes_address <= set(noted)
+    for name in takes_address:
+        assert noted[name]["class"] == "read" and "argument rules" in noted[name]["note"], name
+        assert _passes(name), name  # a read by name: the argument decides
+    sentry_profile = [
+        tool for server, tool in TOOLS if server == "@sentry/mcp-server" and tool["name"] == "get_profile"
+    ]
+    assert len(sentry_profile) == 1 and "argument rules" in sentry_profile[0]["note"]
