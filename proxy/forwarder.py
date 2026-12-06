@@ -18,7 +18,7 @@ from typing import Any
 
 import httpx
 
-from . import settings
+from . import safe_json, settings
 
 # Injected by tests to avoid real network I/O.
 _test_transport: Any = None
@@ -111,9 +111,19 @@ async def forward_full(payload: dict, headers: dict | None = None) -> ForwardRes
     except ValueError:
         timeout = 30.0
 
+    # Encode the request here, outside the block below, so that a request we cannot encode is
+    # never reported as a bad reply from the upstream. /mcp refuses such bodies at the door;
+    # this is for a request stored before that check existed.
+    try:
+        content = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    except ValueError:
+        return _error(
+            rpc_id, -32600, "The request holds text or a number that cannot be sent on. Nothing was forwarded."
+        )
+
     try:
         async with httpx.AsyncClient(**client_kwargs) as client:
-            resp = await client.post(upstream_url, json=payload, headers=out_headers, timeout=timeout)
+            resp = await client.post(upstream_url, content=content, headers=out_headers, timeout=timeout)
             resp.raise_for_status()
             back = {k: resp.headers[k] for k in _PASSTHROUGH_RESPONSE_HEADERS if k in resp.headers}
 
@@ -125,7 +135,8 @@ async def forward_full(payload: dict, headers: dict | None = None) -> ForwardRes
                 body = _parse_sse(resp.text, rpc_id)
             else:
                 body = resp.json()
-            if not isinstance(body, dict):
+            # A reply we could not pass on or store (half a surrogate pair, NaN) is invalid too.
+            if not isinstance(body, dict) or not safe_json.encodable(body):
                 return _error(rpc_id, -32004, "Upstream MCP server returned an invalid response.")
             return ForwardResult(body, headers=back)
     except httpx.TimeoutException:

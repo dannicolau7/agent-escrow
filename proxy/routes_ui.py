@@ -13,6 +13,7 @@ from . import checkpoint as _checkpoint
 from . import db
 from . import metrics as _metrics
 from . import receipt as _receipt
+from . import safe_json as _safe_json
 from . import settings as _settings
 from .auth import load_keys, require_admin, require_approver, require_viewer
 from .db import get_audit_log, get_pending_actions, get_resolved_history
@@ -33,7 +34,8 @@ class ResolveRequest(BaseModel):
 @router.get("/api/pending", dependencies=[Depends(require_viewer)])
 def list_pending():
     db.ensure_db()
-    return get_pending_actions()
+    # Cleaned for display: one row that cannot be encoded must not hide every other row.
+    return _safe_json.clean(get_pending_actions())
 
 
 @router.post("/api/resolve", dependencies=[Depends(require_approver)])
@@ -99,7 +101,7 @@ async def sse_events():
 @router.get("/api/history", dependencies=[Depends(require_viewer)])
 def list_history(limit: int = Query(20, ge=1, le=1000)):
     db.ensure_db()
-    return get_resolved_history(limit)
+    return _safe_json.clean(get_resolved_history(limit))
 
 
 @router.get("/api/audit", dependencies=[Depends(require_viewer)])
@@ -109,7 +111,7 @@ def list_audit(
     event_type: str | None = None,
 ):
     db.ensure_db()
-    return get_audit_log(limit=limit, action_id=action_id, event_type=event_type)
+    return _safe_json.clean(get_audit_log(limit=limit, action_id=action_id, event_type=event_type))
 
 
 @router.get("/api/agent-identity", dependencies=[Depends(require_viewer)])
@@ -223,7 +225,7 @@ def export_audit(
     if format == "jsonl":
         body = "".join(json.dumps(r, default=str) + "\n" for r in rows)
         return Response(
-            body,
+            body.encode("utf-8", "backslashreplace"),
             media_type="application/x-ndjson",
             headers={"Content-Disposition": 'attachment; filename="escrow-audit.jsonl"'},
         )
@@ -237,7 +239,8 @@ def export_audit(
             r["detail"] = json.dumps(r["detail"], sort_keys=True)
         writer.writerow(r)
     return Response(
-        buf.getvalue(),
+        # Escapes, rather than fails on, text that is not valid Unicode.
+        buf.getvalue().encode("utf-8", "backslashreplace"),
         media_type="text/csv",
         headers={"Content-Disposition": 'attachment; filename="escrow-audit.csv"'},
     )
