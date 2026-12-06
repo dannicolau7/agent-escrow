@@ -19,6 +19,7 @@ EXECUTION_UNKNOWN = "UNKNOWN"
 
 DISCONNECTED_REASON = "Agent disconnected before review."
 CANCELLED_REASON = "Agent cancelled the call before review."
+NOT_SENT_REASON = "Approved, but the agent was gone before the call was sent upstream. The action did not run."
 
 
 def _rpc_error(rpc_id: Any, message: str, code: int = -32000) -> dict:
@@ -293,6 +294,19 @@ async def process_mcp_call(
             )
             broadcast("action_resolved", {"action_id": action_id, "status": "REJECTED"})
             log.info("action.cancelled", extra={"action_id": action_id, "tool_name": tool_name})
+        elif (db.get_action(action_id) or {}).get("status") == "APPROVED":
+            # A reviewer approved in the same instant the agent left.  The approval stands
+            # in the database, but the call is not sent with nobody waiting for it.  Say so,
+            # or the record could not be told from a call that ran and left no trace.
+            db.record_execution(action_id, "FAILED", {"error": NOT_SENT_REASON})
+            db.insert_audit_log(
+                "action.not_sent",
+                action_id=action_id,
+                actor=submitted_by,
+                ip_address=ip_address,
+                detail={"tool_name": tool_name, "why": "agent_gone_at_approval", "sent_upstream": False},
+            )
+            log.warning("action.not_sent", extra={"action_id": action_id, "tool_name": tool_name})
         raise
     finally:
         EXECUTION_WAITERS.pop(action_id, None)

@@ -414,3 +414,30 @@ async def test_async_mode_reports_an_interrupted_call_as_unknown(upstream, clien
     assert out["isError"] is True
     assert out["structuredContent"] == {"status": "APPROVED", "action_id": action_id, "execution": "UNKNOWN"}
     assert "not known" in out["content"][0]["text"]
+
+
+async def test_approval_in_the_instant_the_agent_leaves_is_recorded_as_not_sent(upstream):
+    """Regression: the reviewer's approval and the agent's disconnect land together.
+
+    The database already says APPROVED, so the call cannot be rejected, and it is not sent
+    with nobody waiting.  That used to leave APPROVED with no outcome and no audit row,
+    the same record as a call that ran and was never written down.
+    """
+    call = asyncio.ensure_future(proxy_engine.process_mcp_call(_call("delete_user"), submitted_by="bot-a"))
+    await wait_until_held()
+    action_id = db.get_pending_actions()[0]["id"]
+
+    # No await between the three steps: the waiter is woken and cancelled before it runs.
+    assert db.update_action_status(action_id, "APPROVED", None, resolved_by="alice")
+    proxy_engine.resolve_waiter(action_id, "APPROVED")
+    call.cancel()
+    await asyncio.wait({call})
+    assert call.cancelled()
+
+    row = db.get_action(action_id) or {}
+    assert row["status"] == "APPROVED"  # the database decided; it is not rewritten
+    assert row["execution_status"] == "FAILED"
+    assert "did not run" in row["execution_result"]
+    assert _events(action_id)[-1] == "action.not_sent"
+    assert upstream.methods() == []  # and it really was not sent
+    assert action_id not in EXECUTION_WAITERS
