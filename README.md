@@ -180,7 +180,7 @@ Many MCP clients give up on a request after about 60 seconds; a human review can
   | `escrow_get_result`, approved but the tool failed | `isError: true`. `{"status": "APPROVED", "action_id": …, "execution": "FAILED", "error": …}` in both places. |
   | `escrow_get_result` with an unknown id, or another agent's | JSON-RPC error `-32602`, `Unknown action_id`. |
 
-  To tell whether an answer is final, read `_meta["agentescrow/action"]`: it is always escrow's, while `structuredContent` belongs to the tool once the call has run. Escrow never adds fields to a tool's `structuredContent`.
+  To tell whether an answer is final, read `_meta["agentescrow/action"]`: it is always escrow's (if the upstream sends that key itself, it is removed or replaced), while `structuredContent` belongs to the tool once the call has run. A result without it is the tool's own answer to a call that was not held. Escrow never adds fields to a tool's `structuredContent`.
 
   Why `outputSchema` is removed: client libraries such as the official MCP SDKs check each result against the schema from `tools/list` and raise when it does not fit. The "held" answer is not the tool's output, so it cannot fit a schema with required fields. Without the schema the client accepts it and the agent gets its `action_id`. The tools' results are not changed. In `wait` mode schemas are passed on untouched, because there the answer to a held call is the tool's real result or an error.
 

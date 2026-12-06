@@ -48,7 +48,23 @@ async def _execute(
         "action.executed" if succeeded else "action.execution_failed",
         extra={"action_id": action_id, "tool_name": tool_name},
     )
-    return body
+    return _without_escrow_meta(body)
+
+
+def _without_escrow_meta(body: dict) -> dict:
+    """Drop `_meta["agentescrow/action"]` from a result the upstream sent.
+
+    That key is escrow's: agents read it to tell "held", "rejected" and "ran" apart.  An
+    upstream must not be able to set it on a result that goes straight back to the agent
+    (a call that was not held, or an approved call in wait mode).  Nothing else changes.
+    """
+    result = body.get("result")
+    if not isinstance(result, dict):
+        return body
+    meta = result.get("_meta")
+    if not isinstance(meta, dict) or META_KEY not in meta:
+        return body
+    return {**body, "result": {**result, "_meta": {k: v for k, v in meta.items() if k != META_KEY}}}
 
 
 RESULT_TOOL = "escrow_get_result"
