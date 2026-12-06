@@ -37,6 +37,17 @@ MAX_TRAILING_FORM_WORDS = 6
 # "rm") would hit "monkey", "event" and "form".
 _GLUE_MIN_CHARS = 5
 
+# Behind a namespace that names no product ("api"), the words after the read verb must name
+# what is read.  These name nothing: "api_get_request", "api_get_endpoint", "api_get_v2" and
+# "api_get_data" are a generic HTTP GET as much as "api_get" is.  A word of one letter, a
+# number or a version ("v2") names nothing either.
+_GENERIC_NOUNS = frozenset(
+    "a an the any all it this that raw json xml data body content contents text result results response responses "
+    "request requests endpoint endpoints path paths route routes resource resources item items object objects "
+    "thing things proxy passthrough generic http https rest api apis call calls method".split()
+)
+_VERSION = re.compile(r"v?[0-9]+\Z")
+
 _TOP_KEYS = {"version", "rules", "argument_rules", "always_hold", "always_allow", "default_action"}
 _RULES_KEYS = {
     "auto_approve_verbs",
@@ -415,7 +426,8 @@ def tokenize(tool_name: str) -> list[str]:
 #        b. its first word is a listed namespace and the
 #           SECOND word is a read verb                       jira_get_issue
 #           (behind a generic namespace such as "api", only
-#           with something after the verb: API-get-user)
+#           with a word after the verb that names what is
+#           read: API-get-user, not api_get_request)
 #        c. its first word is a listed namespace, its LAST
 #           word is a trailing read verb, no mutation word
 #           of any kind comes after the namespace, and it
@@ -480,6 +492,9 @@ def _all_words(p: NamePolicy, name: str, words: list[str]) -> set[str]:
         found.update(piece.lower() for piece in re.findall(r"[A-Z][a-z]+|[A-Z]+|[a-z]+|[0-9]+", part))
         # "deletev2", "deleteV10": drop the version, keep the word.
         found.update(re.findall(r"[a-z]+", re.sub(r"v?[0-9]+", " ", part.lower())))
+    # "killall", "swapall", "evictall": any hold word with "all" stuck to it is that word.
+    hold_words = p.state_words | p.chain_words | frozenset().union(*(rule.words for rule in p.mutations))
+    found.update(w[:-3] for w in list(found) if w.endswith("all") and w[:-3] in hold_words)
     # The namespace is a product name ("azurebackup"), not a place to look for "backup".
     skip = words[0] if words and words[0] in p.namespaces else None
     for word in [w for w in found if w != skip and len(w) > _GLUE_MIN_CHARS]:
@@ -509,8 +524,8 @@ def _reads_by_name(
     if len(words) < 2 or words[0] not in p.namespaces:
         return False
     if words[1] in p.read_verbs:
-        if words[0] in p.generic_namespaces and len(words) < 3:
-            return False  # "api_get": a read of nothing in particular
+        if words[0] in p.generic_namespaces and not any(_names_something(w) for w in words[2:]):
+            return False  # "api_get", "api_get_request", "api_get_v2": a read of nothing in particular
         return words[1] not in p.noun_verbs or _nothing_but_nouns(p, words, 2, word_set, matching)
     # Last word is a read verb ("storage_account_list").  The words in between could be
     # anything, so this form is the strictest: a mutation rule of any kind after the
@@ -520,6 +535,10 @@ def _reads_by_name(
     if len(words) > MAX_TRAILING_FORM_WORDS:
         return False
     return _nothing_but_nouns(p, words, 1, word_set, matching)
+
+
+def _names_something(word: str) -> bool:
+    return len(word) > 1 and word not in _GENERIC_NOUNS and not _VERSION.match(word)
 
 
 def _nothing_but_nouns(

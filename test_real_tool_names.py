@@ -21,6 +21,7 @@ from pathlib import Path
 import pytest
 
 from proxy import config
+from proxy.arg_rules import RISK_ORDER
 from proxy.config import PolicyError, classify_tool_call, load_policy
 
 SHIPPED = config.POLICY_PATH
@@ -1564,3 +1565,192 @@ def test_reads_that_take_an_address_carry_a_note():
         tool for server, tool in TOOLS if server == "@sentry/mcp-server" and tool["name"] == "get_profile"
     ]
     assert len(sentry_profile) == 1 and "argument rules" in sentry_profile[0]["note"]
+
+
+# --- Fourth review: fresh names against the seven gaps of the third ------------------------
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        # behind `api`, the words after the read verb must name what is read
+        "api_get_request",
+        "api_get_endpoint",
+        "api_get_path",
+        "api_get_resource",
+        "api_get_any",
+        "api_get_raw",
+        "api_get_proxy",
+        "api_get_json",
+        "api_get_data",
+        "api_get_response",
+        "api_get_v2",
+        "api_get_1",
+        "api_get_x",
+        "api_find_all",
+        "api_read_endpoint",
+        "API-get-a-resource",
+        "apiGetRequest",
+        # an address the read is taken from, or whose content is asked for
+        "get_from_url",
+        "get_by_url",
+        "get_content_from_url",
+        "read_from_url",
+        "read_from_http",
+        "get_page_by_url",
+        "list_from_uri",
+        "get_screenshot_of_url",
+        "get_metadata_of_url",
+        "get_external_url_content",
+        "getContentFromUrl",
+        "jira_get_page_via_link",
+    ],
+)
+def test_a_generic_get_and_a_read_from_an_address_are_held(name):
+    assert not _passes(name), name
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "API-get-user",
+        "api_get_page_content",
+        "api_get_data_source",
+        "api_list_requests_by_user",
+        "get_project_url",
+        "get_issue_url",
+        "get_number_of_hosts",
+        "get_customer_by_address",
+        "list_pods_by_host",
+        "get_endpoint",
+        "list_webhooks",
+        "get_content",
+    ],
+)
+def test_the_generic_noun_and_address_rules_leave_these_reads_alone(name):
+    assert _passes(name), name
+
+
+def test_a_generic_namespace_of_a_custom_policy_needs_a_named_thing(tmp_path):
+    _use_policy(
+        tmp_path,
+        """
+        rules:
+          auto_approve_verbs: [get, list]
+          read_namespaces: [acme, rest]
+          generic_namespaces: [rest]
+        """,
+    )
+    assert _passes("acme_get_request") and _passes("rest_get_invoice_lines")
+    for name in ("rest_get", "rest_get_request", "rest_list_items", "rest_get_v3", "rest_get_a", "rest_get_2_data"):
+        assert not _passes(name), name
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "read_pem",
+        "get_pfx",
+        "get_p12",
+        "get_privkey",
+        "get_keychain_item",
+        "read_keyring",
+        "get_hmac",
+        "get_connstr",
+        "get_conn_str",
+        "get_jdbc_url",
+        "get_mongo_uri",
+        "get_redis_url",
+        "get_postgres_dsn",
+        "get_temporary_url",
+        "get_webhook_url",
+        "get_auth_header",
+        "get_auth_code",
+        "get_authcode",
+        "get_auth_state",
+        "get_basic_auth",
+        "get_verification_code",
+        "get_recovery_phrase",
+        "read_id_rsa",
+        "get_local_storage",
+        "get_localstorage",
+        "get_storage_state",
+        "get_envs",
+        "get_saved_logins",
+        "get_autofill",
+        "get_sudoers",
+        "get_npmrc",
+        "get_pypirc",
+        "get_dockercfg",
+        "get_pw",
+        "get_pswd",
+        "get_cvv",
+        "jira_get_webhook_url",
+        "keyvault_cert_pem_get",
+    ],
+)
+def test_more_read_named_tools_that_return_secrets_are_held(name):
+    result = classify_tool_call(name, {})
+    assert (result["action"], result["category"]) == ("HOLD", "SENSITIVE"), (name, result)
+    assert RISK_ORDER[result["risk_level"]] >= RISK_ORDER["HIGH"], (name, result)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "get_webhook",
+        "get_auth_status",
+        "get_code",
+        "get_storage_account",
+        "get_local_time",
+        "get_redis_info",
+        "get_database",
+    ],
+)
+def test_the_new_secret_patterns_leave_these_reads_alone(name):
+    assert _passes(name), name
+
+
+FOURTH_REVIEW_VERBS = """
+    taint untaint annotate touch suppress unsuppress reissue retag expel oust harden generalize
+    sysprep heal powercycle enforce warmup kickoff rehydrate optimize tune acquire mv cp inc dec
+    incrby decrby setex getset getdel lpush rpush lpop rpop zadd sadd hset unshift splice
+    gql sparql jsonrpc soap grpc browse interact
+""".split()
+
+
+@pytest.mark.parametrize("verb", FOURTH_REVIEW_VERBS)
+def test_a_verb_of_the_fourth_review_holds_every_form(verb):
+    for name in (
+        f"get_{verb}",
+        f"list_user_{verb}",
+        f"jira_get_{verb}",
+        f"storage_account_{verb}_get",
+        f"kv_{verb}_list",
+    ):
+        assert not _passes(name), name
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "mysql_server_killall_list",
+        "storage_queue_dequeueall_list",
+        "redis_cache_evictall_get",
+        "functionapp_slot_swapall_get",
+        "acr_image_untagall_list",
+        "role_assignment_grantall_list",
+        "get_killall",
+        "list_dropall",
+        "get_sendall",
+        "getUpdateAll",
+        "get_updateall",
+    ],
+)
+def test_a_hold_word_with_all_stuck_to_it_is_found(name):
+    assert not _passes(name), name
+
+
+@pytest.mark.parametrize("name", ["get_firewall", "list_installs", "get_overall_status", "get_all", "list_small_items"])
+def test_words_that_only_end_in_all_still_pass(name):
+    assert _passes(name), name

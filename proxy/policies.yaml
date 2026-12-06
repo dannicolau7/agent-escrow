@@ -130,7 +130,9 @@ rules:
   # Namespaces that name no product.  "api_get" and "api_search" say nothing
   # about what is read (a generic HTTP GET looks like that), so behind one of
   # these only "<namespace>_<read verb>_<what>" passes: "API-get-user" does,
-  # "api_get", "api_list" and "api_user_list" are held.  Every name `api` lets
+  # "api_get", "api_list" and "api_user_list" are held.  <what> must name a thing:
+  # "api_get_request", "api_get_data" and "api_get_v2" are held too (the words that
+  # name nothing are _GENERIC_NOUNS in proxy/config.py).  Every name `api` lets
   # through in test_data/real_tool_names.json is a Notion read (API-get-user,
   # API-get-users, API-get-self, API-retrieve-a-page, API-retrieve-a-page-property,
   # API-retrieve-a-comment, API-retrieve-a-data-source, API-retrieve-a-database,
@@ -192,7 +194,14 @@ rules:
     click, navigate, hover, drag, swipe, scroll, tap, dial, fill, flip, switch, eject,
     ping, poke, tunnel,
     # fetching and running what the caller names
-    scrape, crawl, extract, transcode, curl, wget, graphql, cypher, kql, aql, rpc]
+    scrape, crawl, extract, transcode, curl, wget, graphql, cypher, kql, aql, rpc,
+    gql, sparql, jsonrpc, soap, grpc, browse, interact,
+    # found by a fourth review: verbs no list had, behind a read verb or before a last one
+    # ("kv_setex_get", "aks_node_taint_get", "get_mv", "redis_lpush_list")
+    taint, untaint, annotate, touch, suppress, unsuppress, reissue, retag, expel, oust,
+    harden, generalize, sysprep, heal, powercycle, enforce, warmup, kickoff, rehydrate,
+    optimize, tune, acquire, mv, cp, inc, dec, incrby, decrby, setex, getset, getdel,
+    lpush, rpush, lpop, rpop, zadd, sadd, hset, unshift, splice]
 
   # Words that chain a second operation onto a read.  Any tool name containing
   # one of these is held, so "get_and_remove_user" can't sneak through.
@@ -252,10 +261,17 @@ rules:
               # places secrets are kept ("read_clipboard", "get_dotenv",
               # "functionapp_appsettings_list", "eventhubs_namespace_authrule_list")
               clipboard, pasteboard, dotenv, envvar, envvars, appsetting, appsettings,
-              authrule, authrules, htpasswd, netrc, pgpass, keystore, keytab]
+              authrule, authrules, htpasswd, netrc, pgpass, keystore, keytab,
+              # more of the same, found by a fourth review ("read_pem", "get_keychain_item",
+              # "get_connstr", "get_authcode", "get_npmrc")
+              pem, pfx, p12, pkcs12, privkey, keychain, keyring, hmac, connstr, authcode,
+              envs, logins, autofill, localstorage, sudoers, dockercfg, npmrc, pypirc,
+              pw, pswd, cvv]
       # ... and as two words: "get_connection_string" (returns the database password),
       # "list_environment_variables", "get_database_url", "get_signed_url", "get_2fa_code".
-      pattern: "(^|_)(connection|conn)_(string|uri|url)s?(_|$)|(^|_)(environment|env)_var(iable)?s?(_|$)|(^|_)(database|db)_(url|uri|dsn)s?(_|$)|(^|_)signed_(url|uri|link)s?(_|$)|(^|_)app_settings?(_|$)|(^|_)auth_rules?(_|$)|(^|_)(recovery|backup)_codes?(_|$)|(^|_)2_?fa(_|$)|(^|_)(two|multi)_factor(_|$)|(^|_)(view|act|login|browse|show)_as(_|$)"
+      # Also "get_jdbc_url", "get_redis_url" (the password is in it), "get_webhook_url" (the
+      # address is the secret), "get_auth_header", "get_verification_code", "get_storage_state".
+      pattern: "(^|_)(connection|conn)_(string|str|uri|url)s?(_|$)|(^|_)(environment|env)_var(iable)?s?(_|$)|(^|_)(database|db|jdbc|mongo|mongodb|redis|postgres|postgresql|mysql|amqp|broker)_(url|uri|dsn)s?(_|$)|(^|_)(signed|temporary|temp|expiring)_(url|uri|link)s?(_|$)|(^|_)webhook_(url|uri)s?(_|$)|(^|_)(auth|authentication)_(header|code|state)s?(_|$)|(^|_)basic_auth(_|$)|(^|_)(verification|login|security|sms|one_time)_codes?(_|$)|(^|_)(seed|recovery|secret|backup)_phrases?(_|$)|(^|_)id_(rsa|dsa|ecdsa|ed25519)(_|$)|(^|_)(local|session)_storage(_|$)|(^|_)storage_state(_|$)|(^|_)app_settings?(_|$)|(^|_)auth_rules?(_|$)|(^|_)(recovery|backup)_codes?(_|$)|(^|_)2_?fa(_|$)|(^|_)(two|multi)_factor(_|$)|(^|_)(view|act|login|browse|show)_as(_|$)"
       unless_words: [press, keyboard, keypress, hotkey]
       risk_level: HIGH
       category: SENSITIVE
@@ -275,7 +291,9 @@ rules:
     # A read verb straight before "url" names a tool that fetches an address the caller
     # gives ("read_url", "api_get_url", "retrieve_webpage"), so data can leave in it.
     # "get_project_url" (returns an address) stays a read.
-    - pattern: "(^|_)(get|list|search|read|describe|find|retrieve|count|show|view)_(url|uri|http|https|webpage|web_page|website)s?(_|$)"
+    # So does an address the read is taken from ("get_content_from_url", "get_page_by_url",
+    # "get_screenshot_of_url") or whose content is asked for ("get_external_url_content").
+    - pattern: "(^|_)(get|list|search|read|describe|find|retrieve|count|show|view)_(url|uri|http|https|webpage|web_page|website)s?(_|$)|(^|_)(from|by|of|at|via)_(url|uri|http|https|link|href)s?(_|$)|(^|_)(url|uri|link|href)s?_(content|contents|text|html|body|markdown|source)(_|$)"
       risk_level: MEDIUM
       category: NETWORK
       override_read: true
