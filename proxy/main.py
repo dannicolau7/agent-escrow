@@ -237,11 +237,23 @@ async def handle_mcp(request: Request):
 
 
 def _with_result_tool(body: dict) -> dict:
-    """Advertise escrow_get_result alongside the upstream's tools (async mode)."""
+    """Rewrite tools/list for async mode.
+
+    Adds escrow_get_result, and removes every tool's outputSchema.  In async mode the
+    first answer to a held call is the "held for review" notice, not the tool's output,
+    so it cannot match the tool's schema.  Clients that check results against the
+    advertised schema (the official MCP SDKs do) would raise and the agent would never
+    get the action_id.  Results themselves are not changed: structuredContent still
+    comes back exactly as the upstream sent it.
+    """
     result = body.get("result")
     if not isinstance(result, dict) or not isinstance(result.get("tools"), list):
         return body
-    tools = [t for t in result["tools"] if not (isinstance(t, dict) and t.get("name") == RESULT_TOOL)]
+    tools = [
+        {k: v for k, v in t.items() if k != "outputSchema"} if isinstance(t, dict) else t
+        for t in result["tools"]
+        if not (isinstance(t, dict) and t.get("name") == RESULT_TOOL)
+    ]
     return {**body, "result": {**result, "tools": [*tools, RESULT_TOOL_DEFINITION]}}
 
 

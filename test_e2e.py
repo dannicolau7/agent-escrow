@@ -336,7 +336,7 @@ def test_async_mode_end_to_end(tmp_path):
         s.api("POST", "/api/resolve", "k-approver", json={"action_id": action_id, "decision": "APPROVED"})
         for _ in range(100):
             out = result()
-            if "escrow_status" in out["result"].get("structuredContent", {}):
+            if out["result"]["_meta"]["agentescrow/action"].get("execution") == "SUCCEEDED":
                 break
             time.sleep(0.05)
         assert "fake upstream ran delete_user" in out["result"]["content"][0]["text"]

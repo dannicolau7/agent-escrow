@@ -70,8 +70,9 @@ async def call_tool(client, rid, name, args, session):
                 {"name": "escrow_get_result", "arguments": {"action_id": held["action_id"]}},
                 session,
             )
-            sc = body.get("result", {}).get("structuredContent", {})
-            if sc.get("status") not in ("PENDING",) and sc.get("execution") != "RUNNING":
+            # Escrow's own fields are in _meta; structuredContent may be the tool's real output.
+            state = (body.get("result", {}).get("_meta") or {}).get("agentescrow/action", {})
+            if state.get("status") != "PENDING" and state.get("execution") != "RUNNING":
                 break
     took = time.monotonic() - t0
     if "error" in body or body.get("result", {}).get("isError"):

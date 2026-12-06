@@ -22,7 +22,41 @@ TOOLS = [
     {"name": "delete_user", "description": "Delete a user", "inputSchema": {"type": "object"}},
     {"name": "transfer_funds", "description": "Move money", "inputSchema": {"type": "object"}},
     {"name": "send_email", "description": "Send an email", "inputSchema": {"type": "object"}},
+    # Two tools with a strict output schema (required fields, nothing extra allowed), like the
+    # ones MCP server frameworks generate.  Clients check structuredContent against it.
+    {
+        "name": "refund_payment",
+        "description": "Refund a payment",
+        "inputSchema": {"type": "object"},
+        "outputSchema": {
+            "type": "object",
+            "properties": {"refund_id": {"type": "string"}, "amount": {"type": "number"}},
+            "required": ["refund_id", "amount"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_invoice",
+        "description": "Read an invoice",
+        "inputSchema": {"type": "object"},
+        "outputSchema": {
+            "type": "object",
+            "properties": {"invoice_id": {"type": "string"}, "total": {"type": "number"}},
+            "required": ["invoice_id", "total"],
+            "additionalProperties": False,
+        },
+    },
 ]
+
+
+def _structured(name: str, args: dict) -> dict | None:
+    """structuredContent for the tools that declare an outputSchema."""
+    if name == "refund_payment":
+        return {"refund_id": "rf_1", "amount": args.get("amount", 0)}
+    if name == "get_invoice":
+        return {"invoice_id": str(args.get("id", "inv_1")), "total": 12.5}
+    return None
+
 
 app = FastAPI(title="fake MCP upstream")
 # Last request seen, for tests: GET /_last
@@ -78,6 +112,9 @@ async def mcp(request: Request):
             ],
             "isError": failed,
         }
+        structured = _structured(name, args)
+        if structured is not None and not failed:
+            result["structuredContent"] = structured
     elif method == "ping":
         result = {}
     else:
