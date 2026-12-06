@@ -1,6 +1,6 @@
 # AgentEscrow — Roadmap & Tracking
 
-_Last updated: 2026-12-05 (a rejection can come back as a tool result)_
+_Last updated: 2026-12-06 (fixes from trials against real MCP servers: sessions, upstream errors, unknown outcomes, keys in logs)_
 
 ## Now
 
@@ -32,7 +32,19 @@ _Last updated: 2026-12-05 (a rejection can come back as a tool result)_
   - **How the newer version differs:** every request stands alone. No `initialize`, no `Mcp-Session-Id`, nothing to close. Each POST carries `Mcp-Protocol-Version` and `Mcp-Method`, and a `tools/call` also carries `Mcp-Name` with the tool's name. Client details travel in `params._meta`.
   - **What support would need:** (1) allow `server/discover`, which is read-only; (2) send `Mcp-Method` and `Mcp-Name` upstream, since the forwarder passes only the session and version headers today (inferred from the code, not tested); (3) **write `Mcp-Name` from the body the proxy classified, never copy the agent's header**. Otherwise a call could say `get_user` in the body and `delete_user` in the header.
   - **Open design question:** with no sessions, decide how `wait` and `async` hold modes should behave, and whether `escrow_get_result` still identifies the submitting agent well enough.
-- [ ] **Older-mode requests the proxy refuses.** Only `POST /mcp` exists. The client's `DELETE /mcp` (close session) gets 405, so sessions are not closed upstream; and its `GET /mcp` (a channel for server-initiated messages) is not supported either. Harmless in the test. Forward the close, and decide whether server-initiated messages should pass at all.
+- [ ] **Older-mode requests the proxy refuses.** The client's `GET /mcp` (a channel for server-initiated messages) is not supported. Decide whether server-initiated messages should pass at all.
+  - [x] **`DELETE /mcp` (close session) is forwarded** (2026-12-06). It used to get 405, so a stateful bridge kept one server process per agent session until its own timeout. Agent key required, audited, only the session headers and the upstream token go upstream.
+  - [ ] **The signer does not forward DELETE** (POST only, in both `proxy/signer.py` and `signer/main.go`). Behind it, sessions still end by the upstream's timeout. Change both signers together.
+  - [ ] **Sessions are not tied to the agent that opened them.** Any agent key that knows a session id can use or end that session; the proxy keeps no record of who opened it.
+
+### Found in trials against real MCP servers (2026-12-06)
+
+- [x] **A timeout after the call was sent is "outcome unknown", not "failed".** A 35-second tool behind a JSON-response upstream hit the 30-second `MCP_UPSTREAM_TIMEOUT`, was recorded FAILED and had in fact run. Now `execution_status: UNKNOWN`, audit event `action.execution_unknown`, shown in the dashboard, and the agent is told not to retry blindly.
+  - [ ] A connection that drops after the request was sent (not a timeout) is still recorded FAILED, though the tool may have run.
+- [x] **Upstream HTTP errors keep their meaning.** 404 for a session reaches the client as 404 ("initialize again"); other errors keep the upstream's JSON-RPC code and message. Other error bodies are never passed on.
+  - [ ] A `tools/call` sent without an id (a notification) is answered 200 with an empty result; a real server answers 202 with no body.
+- [x] **No key in the access log.** `/api/events?api_key=` was written by uvicorn's access log. The access log is now off in every start command, and keys are removed from URLs if it is turned on.
+  - [ ] Longer term: a short-lived ticket for the event stream instead of the key in the URL.
 - [ ] **Regex cost.** Argument-rule patterns run on agent-supplied text up to 100,000 characters. A slow pattern could stall the single instance. Measure, and add a time or length guard.
 - [ ] **Independent security review** before a customer relies on it. The checks so far were targeted probing, not a penetration test.
 
