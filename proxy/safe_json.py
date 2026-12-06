@@ -8,7 +8,10 @@ Python's JSON parser accepts three things that the rest of the proxy cannot hand
 - the bare words ``NaN``, ``Infinity`` and ``-Infinity``, which are not JSON;
 - a number such as ``1e400``, which overflows to infinity.
 
-``parse_request`` refuses all three before anything is classified, stored, audited with its
+A fourth is valid JSON but just as harmful: lists or objects nested hundreds of levels deep.
+They parse and store, and then every response that includes the row runs out of stack.
+
+``parse_request`` refuses all four before anything is classified, stored, audited with its
 arguments or forwarded. ``clean`` is for reading: a row written before this check existed
 must not take the reviewer API down with it.
 """
@@ -22,6 +25,14 @@ from typing import Any
 
 _SURROGATE = re.compile("[\ud800-\udfff]")
 _REPLACEMENT = "\ufffd"
+
+# How deeply lists and objects may nest in a request body or an upstream reply. Real MCP calls
+# stay far below this; deeper bodies have no use except to exhaust the stack of whatever reads
+# the stored row later.
+MAX_DEPTH = 100
+# `clean` shows this many levels: a whole stored request plus the row and list around it.
+_MAX_SHOWN_DEPTH = MAX_DEPTH + 16
+_TOO_DEEP = "[nested too deeply to show]"
 
 
 class RefusedBody(ValueError):
@@ -47,6 +58,23 @@ def encodable(value: Any) -> bool:
     except (ValueError, TypeError, RecursionError):  # UnicodeEncodeError is a ValueError
         return False
     return True
+
+
+def too_deep(value: Any, limit: int = MAX_DEPTH) -> bool:
+    """True if lists and objects in `value` nest more than `limit` levels. Never recurses."""
+    todo: list[tuple[Any, int]] = [(value, 1)]
+    while todo:
+        item, depth = todo.pop()
+        if isinstance(item, dict):
+            children: Any = item.values()
+        elif isinstance(item, list | tuple):
+            children = item
+        else:
+            continue
+        if depth > limit:
+            return True
+        todo.extend((child, depth + 1) for child in children)
+    return False
 
 
 def _usable_id(payload: Any) -> Any:
@@ -84,6 +112,13 @@ def parse_request(raw: bytes) -> Any:
             _usable_id(payload),
             reason="number_overflow",
         )
+    if too_deep(payload):
+        raise RefusedBody(
+            -32600,
+            f"Invalid Request: nested more than {MAX_DEPTH} levels deep",
+            _usable_id(payload),
+            reason="too_deeply_nested",
+        )
     if not encodable(payload):
         raise RefusedBody(
             -32600,
@@ -94,19 +129,22 @@ def parse_request(raw: bytes) -> Any:
     return payload
 
 
-def clean(value: Any) -> Any:
+def clean(value: Any, _depth: int = 1) -> Any:
     """A copy of `value` that can always be sent as a JSON response.
 
     Half surrogate pairs become U+FFFD (the replacement character) and non-finite numbers
-    become the strings "NaN", "Infinity" and "-Infinity". Everything else is unchanged.
+    become the strings "NaN", "Infinity" and "-Infinity". A list or object nested deeper than
+    any request `/mcp` accepts is replaced by a short note. Everything else is unchanged.
     Use it only for showing stored data, never for data that will be executed or hashed.
     """
     if isinstance(value, str):
         return _SURROGATE.sub(_REPLACEMENT, value)
     if isinstance(value, float) and not math.isfinite(value):
         return "NaN" if math.isnan(value) else ("Infinity" if value > 0 else "-Infinity")
-    if isinstance(value, dict):
-        return {clean(k) if isinstance(k, str) else k: clean(v) for k, v in value.items()}
-    if isinstance(value, list | tuple):
-        return [clean(v) for v in value]
+    if isinstance(value, dict | list | tuple):
+        if _depth > _MAX_SHOWN_DEPTH:
+            return _TOO_DEEP
+        if isinstance(value, dict):
+            return {clean(k) if isinstance(k, str) else k: clean(v, _depth + 1) for k, v in value.items()}
+        return [clean(v, _depth + 1) for v in value]
     return value

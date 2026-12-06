@@ -168,10 +168,11 @@ Some request bodies are refused before the call is classified, stored or forward
 - **Text with half of a UTF-16 surrogate pair** (the JSON escape `\ud800` on its own, or the same as raw bytes). It is not valid Unicode. Answer: `-32600 Invalid Request`. A complete pair, such as an emoji written as two escapes, is fine.
 - **`NaN`, `Infinity`, `-Infinity`.** They are not JSON. Answer: `-32700 Parse error`.
 - **A number too large to represent**, such as `1e400`. Answer: `-32600 Invalid Request`.
+- **Lists or objects nested more than 100 levels deep**, counting the request itself. It is valid JSON, but a stored row like that made the same reviewer endpoints fail. Answer: `-32600 Invalid Request`.
 
-Each refusal is written to the audit log as `rpc.refused` with the reason only (`lone_surrogate`, `non_finite_literal`, `number_overflow`); nothing from the body is recorded. With agent signatures on, the signature is still checked first.
+Each refusal is written to the audit log as `rpc.refused` with the reason only (`lone_surrogate`, `non_finite_literal`, `number_overflow`, `too_deeply_nested`); nothing from the body is recorded. With agent signatures on, the signature is still checked first.
 
-Before this check, one such request could make `/api/pending`, `/api/history` and `/api/audit` answer 500 for every reviewer. If a database already holds such a row, those endpoints and the live event stream now show it with each bad character replaced by `�` (U+FFFD) and each such number as the text `"NaN"`, `"Infinity"` or `"-Infinity"`. The stored row and the audit hashes are not changed. An upstream reply holding such values is reported to the agent as an invalid upstream response (`-32004`).
+Before this check, one such request could make `/api/pending`, `/api/history` and `/api/audit` answer 500 for every reviewer. If a database already holds such a row, those endpoints and the live event stream now show it with each bad character replaced by `�` (U+FFFD) and each such number as the text `"NaN"`, `"Infinity"` or `"-Infinity"`, and anything nested deeper than a request may be as the text `"[nested too deeply to show]"`. The stored row and the audit hashes are not changed. An upstream reply holding such values or nested that deeply is reported to the agent as an invalid upstream response (`-32004`).
 
 ## Client timeouts
 

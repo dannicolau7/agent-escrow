@@ -57,6 +57,13 @@ def _call(name: str, arguments: str, rid: str = "7") -> bytes:
     return f'{{"jsonrpc":"2.0","id":{rid},"method":"tools/call","params":{{"name":"{name}","arguments":{arguments}}}}}'.encode()
 
 
+def _nested(opener: str, depth: int) -> str:
+    """JSON text of lists or objects nested `depth` levels deep."""
+    if opener == "[":
+        return "[" * depth + "]" * depth
+    return '{"a":' * depth + "1" + "}" * depth
+
+
 BAD_BODIES = {
     "surrogate in a held call": (_call("delete_record", r'{"id":"\ud800"}'), -32600),
     "surrogate in an auto-approved read": (_call("get_user", r'{"id":"\udfff"}'), -32600),
@@ -75,6 +82,14 @@ BAD_BODIES = {
     "-Infinity in a held call": (_call("delete_record", '{"a":-Infinity}'), -32700),
     "a number that overflows": (_call("get_user", '{"a":1e400}'), -32600),
     "a negative number that overflows": (_call("delete_record", '{"a":[{"b":-1E+999}]}'), -32600),
+    # Valid JSON, but once stored every reviewer response that included the row ran out of stack.
+    "lists nested 1500 deep in a held call": (_call("delete_record", _nested("[", 1500)), -32600),
+    "objects nested 1500 deep in an auto-approved read": (_call("get_user", _nested("{", 1500)), -32600),
+    "nesting one level past the limit": (
+        # The request, params and arguments are three levels of their own.
+        _call("get_user", '{"a":' + _nested("[", safe_json.MAX_DEPTH - 2) + "}"),
+        -32600,
+    ),
 }
 
 
@@ -93,7 +108,12 @@ async def test_the_body_is_refused_before_anything_happens(client, name):
     assert [row["event_type"] for row in rows] == ["rpc.refused"]
     assert rows[0]["actor"] == "billing"
     assert set(rows[0]["detail"]) == {"reason"}
-    assert rows[0]["detail"]["reason"] in ("lone_surrogate", "non_finite_literal", "number_overflow")
+    assert rows[0]["detail"]["reason"] in (
+        "lone_surrogate",
+        "non_finite_literal",
+        "number_overflow",
+        "too_deeply_nested",
+    )
 
     for path in REVIEWER_PATHS:
         assert (await client.get(path, headers=VIEWER)).status_code == 200, path
@@ -135,6 +155,22 @@ async def test_ordinary_text_and_numbers_still_pass(client):
     forwarded = json.loads(client.sent[0])["params"]["arguments"]
     assert forwarded == {"note": "ok \U0001f600 café \x00", "big": 1e308, "small": -2.5e-300, "n": 12345678901234567890}
     assert (await client.get("/api/audit", headers=VIEWER)).status_code == 200
+
+
+async def test_nesting_up_to_the_limit_still_passes(client):
+    # The request, params and arguments are three levels; this is exactly MAX_DEPTH.
+    body = _call("get_user", '{"a":' + _nested("[", safe_json.MAX_DEPTH - 3) + "}")
+    r = await client.post("/mcp", content=body, headers=AGENT)
+    assert "result" in r.json(), r.text
+    assert len(client.sent) == 1
+    for path in REVIEWER_PATHS:
+        assert (await client.get(path, headers=VIEWER)).status_code == 200, path
+
+
+async def test_a_body_too_deep_to_parse_at_all_is_a_parse_error(client):
+    r = await client.post("/mcp", content=_call("delete_record", _nested("[", 200_000)), headers=AGENT)
+    assert r.status_code == 200 and r.json()["error"]["code"] == -32700
+    assert client.sent == [] and db.get_pending_actions() == []
 
 
 async def test_plain_garbage_is_still_a_parse_error_and_is_not_audited(client):
@@ -261,6 +297,55 @@ async def test_the_reviewer_api_survives_a_bad_row_already_stored(client):
     assert "\\ud800" in db.get_action("act_bad_pending")["raw_arguments"]
 
 
+@pytest.mark.parametrize("opener", ["[", "{"])
+async def test_the_reviewer_api_survives_a_deeply_nested_row_already_stored(client, opener):
+    # A row an older version accepted: valid JSON, nested deeper than a response can be built from.
+    deep = json.loads(_nested(opener, 3000))
+    for action_id in ("act_deep_pending", "act_deep_done"):
+        db.insert_action(
+            action_id=action_id,
+            rpc_id="3",
+            tool_name="delete_record",
+            category="DESTRUCTIVE",
+            risk_level="HIGH",
+            reason="because",
+            args={"x": deep},
+            submitted_by="billing",
+        )
+    db.update_action_status("act_deep_done", "REJECTED", "no", resolved_by="rita")
+    db.insert_action(
+        action_id="act_fine",
+        rpc_id="4",
+        tool_name="delete_record",
+        category="DESTRUCTIVE",
+        risk_level="HIGH",
+        reason="please review me",
+        args={"id": 9},
+        submitted_by="billing",
+    )
+    db.insert_audit_log("action.auto_approved", actor="billing", detail={"arguments": {"x": deep}})
+
+    pending = await client.get("/api/pending", headers=VIEWER)
+    assert pending.status_code == 200, pending.text
+    by_id = {row["id"]: row for row in pending.json()}
+    assert by_id["act_fine"]["raw_arguments"] == {"id": 9}  # the innocent row is still listed
+    assert "[nested too deeply to show]" in json.dumps(by_id["act_deep_pending"]["raw_arguments"])
+    for path in ("/api/history", "/api/audit", "/api/audit?limit=1000"):
+        r = await client.get(path, headers=VIEWER)
+        assert r.status_code == 200, (path, r.text[:200])
+    for fmt in ("csv", "jsonl"):
+        assert (await client.get(f"/api/audit/export?format={fmt}", headers=ADMIN)).status_code == 200
+    assert (await client.get("/api/audit/verify", headers=ADMIN)).json()["ok"] is True
+
+
+def test_clean_shows_everything_a_request_within_the_limit_can_hold():
+    deepest = json.loads(_nested("[", safe_json.MAX_DEPTH))
+    row = [{"detail": {"arguments": {"x": deepest}}}]
+    assert safe_json.clean(row) == row
+    assert not safe_json.too_deep(deepest) and safe_json.too_deep([deepest])
+    assert not safe_json.too_deep({"a": [1, "x", None, {"b": 2.5}]})
+
+
 async def test_a_bad_row_is_still_not_readable_without_a_reviewer_key(client):
     _store_bad_rows()
     for path in REVIEWER_PATHS:
@@ -294,7 +379,16 @@ async def test_the_forwarder_does_not_blame_the_upstream_for_a_request_it_never_
     assert client.sent == []
 
 
-@pytest.mark.parametrize("reply", [rb'{"jsonrpc":"2.0","id":7,"result":{"text":"\ud800"}}', b"<html>nope</html>"])
+@pytest.mark.parametrize(
+    "reply",
+    [
+        rb'{"jsonrpc":"2.0","id":7,"result":{"text":"\ud800"}}',
+        b"<html>nope</html>",
+        b'{"jsonrpc":"2.0","id":7,"result":{"v":%s}}' % _nested("[", 3000).encode(),
+        b'{"jsonrpc":"2.0","id":7,"result":{"v":%s}}' % _nested("[", 200_000).encode(),
+    ],
+    ids=["half a surrogate pair", "not JSON", "nested 3000 deep", "too deep to parse"],
+)
 async def test_an_upstream_reply_that_cannot_be_passed_on_is_an_invalid_response(client, reply):
     forwarder_module._test_transport = httpx.MockTransport(
         lambda request: httpx.Response(200, content=reply, headers={"content-type": "application/json"})

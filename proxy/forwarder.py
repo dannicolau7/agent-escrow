@@ -60,7 +60,7 @@ def _parse_sse(text: str, rpc_id: Any) -> dict | None:
                 msg = json.loads("\n".join(data_lines))
                 if isinstance(msg, dict):
                     messages.append(msg)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, RecursionError):  # RecursionError: nested absurdly deep
                 pass
             data_lines = []
     responses = [m for m in messages if "result" in m or "error" in m]
@@ -135,8 +135,9 @@ async def forward_full(payload: dict, headers: dict | None = None) -> ForwardRes
                 body = _parse_sse(resp.text, rpc_id)
             else:
                 body = resp.json()
-            # A reply we could not pass on or store (half a surrogate pair, NaN) is invalid too.
-            if not isinstance(body, dict) or not safe_json.encodable(body):
+            # A reply we could not pass on or store (half a surrogate pair, NaN, nesting deep
+            # enough to exhaust the stack) is invalid too.
+            if not isinstance(body, dict) or safe_json.too_deep(body) or not safe_json.encodable(body):
                 return _error(rpc_id, -32004, "Upstream MCP server returned an invalid response.")
             return ForwardResult(body, headers=back)
     except httpx.TimeoutException:
@@ -145,7 +146,7 @@ async def forward_full(payload: dict, headers: dict | None = None) -> ForwardRes
         return _error(rpc_id, -32002, f"Upstream HTTP error: {exc.response.status_code}")
     except httpx.RequestError as exc:
         return _error(rpc_id, -32003, f"Could not reach upstream MCP server: {exc}")
-    except ValueError:
+    except (ValueError, RecursionError):
         return _error(rpc_id, -32004, "Upstream MCP server returned an invalid response.")
 
 
