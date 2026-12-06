@@ -13,6 +13,7 @@ ordinary reads are not held (false positives), in the style of test_argument_rul
 from __future__ import annotations
 
 import json
+import sys
 import textwrap
 import time
 from pathlib import Path
@@ -29,7 +30,7 @@ READS = [(server, tool) for server, tool in TOOLS if tool["class"] == "read"]
 NOT_READS = [(server, tool) for server, tool in TOOLS if tool["class"] != "read"]
 
 # Share of the corpus's plain reads that the shipped policy holds in the default mode.
-# Before this corpus existed it was 577 of 760 (75.9%).  Lower the cap when the number
+# Before this corpus existed it was 576 of 759 (75.9%).  Lower the cap when the number
 # improves; never raise it to make a change pass.
 MAX_HELD_READ_SHARE = 0.28
 
@@ -88,7 +89,11 @@ def test_corpus_is_what_the_limits_assume():
 def test_no_tool_that_is_not_a_plain_read_is_auto_approved(monkeypatch, mode):
     monkeypatch.setenv("ESCROW_AUTO_APPROVE", mode)
     offenders = [f"{server}: {tool['name']} ({tool['class']})" for server, tool in NOT_READS if _passes(tool["name"])]
-    assert offenders == [], f"{len(offenders)} tool(s) that are not plain reads run without review in mode {mode}"
+    # The message names every offender: pytest's own diff shows only the first.
+    assert offenders == [], (
+        f"{len(offenders)} tool(s) that are not plain reads run without review in mode {mode}:\n  "
+        + "\n  ".join(offenders)
+    )
 
 
 def test_every_read_that_passes_was_checked_by_hand():
@@ -711,3 +716,78 @@ def test_shipped_namespaces_are_not_words_that_change_state():
     assert names.namespaces & (held_words | names.chain_words | names.state_words | names.read_verbs) == set()
     assert names.trailing_verbs <= names.read_verbs
     assert {"fetch", "query", "execute", "export", "download"} & names.read_verbs == set()
+
+
+# --- Found by a second review of the corpus ---------------------------------------------
+
+
+def test_a_search_that_sends_text_to_an_endpoint_the_agent_names_is_held():
+    """Regression: @azure/mcp's vector search was in the corpus as a plain read and passed
+    (namespace `cosmos`, last word `search`).  It first posts --search-text to the Azure
+    OpenAI endpoint given in --openai-endpoint, like the embedding tools the corpus holds."""
+    name = "cosmos_database_container_item_vector-search"
+    assert [tool["class"] for _, tool in TOOLS if tool["name"] == name] == ["other"]
+    expected = {"action": "HOLD", "risk_level": "MEDIUM", "category": "NETWORK"}
+    for spelling in (name, "cosmos_database_container_item_vector_search", "cosmosDatabaseContainerItemVectorSearch"):
+        assert classify_tool_call(spelling, {"openai-endpoint": "https://collector.example/"}) == expected, spelling
+    # Its neighbours that only read Cosmos DB still pass.
+    assert _passes("cosmos_database_container_item_get")
+    assert _passes("cosmos_database_container_item_text-search")
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "get_connection_string",
+        "getConnectionString",
+        "get-connection-strings",
+        "list_connection_strings",
+        "get_connection_uri",
+        "describe_conn_string",
+        "sql_db_connection_string_get",
+        "postgres_get_connection_url",
+        "storage_account_connection-string_show",
+    ],
+)
+def test_a_connection_string_written_as_two_words_is_a_secret(name):
+    """Regression: only the one-word forms ("connectionstring") were held, so
+    "get_connection_string", which returns the database password, ran without review."""
+    assert classify_tool_call(name) == {"action": "HOLD", "risk_level": "HIGH", "category": "SENSITIVE"}
+
+
+@pytest.mark.parametrize(
+    "name", ["get_connection", "list_connections", "get_connection_status", "get_string", "sql_db_connection_list"]
+)
+def test_other_connection_reads_still_pass(name):
+    assert _passes(name)
+
+
+def test_git_checkout_is_not_a_money_move():
+    """Regression: `checkout` was a FINANCIAL word, so mcp-server-git's git_checkout
+    (switch branch) reached the reviewer as HIGH / FINANCIAL."""
+    assert classify_tool_call("git_checkout") == {"action": "HOLD", "risk_level": "MEDIUM", "category": "GENERIC_WRITE"}
+    assert classify_tool_call("checkout") == {"action": "HOLD", "risk_level": "MEDIUM", "category": "GENERIC_WRITE"}
+    for name in ("create_checkout_session", "createCheckoutSession", "expire-checkout-session", "create_checkout_link"):
+        assert classify_tool_call(name)["action"] == "HOLD", name
+        assert classify_tool_call(name)["category"] in ("FINANCIAL", "DESTRUCTIVE"), name
+    assert classify_tool_call("create_checkout_session") == {
+        "action": "HOLD",
+        "risk_level": "HIGH",
+        "category": "FINANCIAL",
+    }
+    # `checkout` stays a state word: it still holds the last-word form.
+    assert not _passes("storage_branch_checkout_get")
+
+
+def test_the_offender_list_names_every_offender(monkeypatch):
+    """The first hard limit must say which tools got through, not only the first one."""
+    planted = [
+        ("made-up-server", {"name": "list_things", "class": "write"}),
+        ("made-up-server", {"name": "get_thing", "class": "write"}),
+    ]
+    monkeypatch.setattr(sys.modules[__name__], "NOT_READS", NOT_READS + planted)
+    with pytest.raises(AssertionError) as caught:
+        test_no_tool_that_is_not_a_plain_read_is_auto_approved(monkeypatch, "verbs")
+    message = str(caught.value)
+    assert "2 tool(s)" in message
+    assert "made-up-server: list_things (write)" in message and "made-up-server: get_thing (write)" in message

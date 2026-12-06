@@ -169,7 +169,7 @@
       {"name": "cosmos_database_container_item_list-recent", "read_only_hint": true, "class": "read", "checked": false},
       {"name": "cosmos_database_container_item_query", "read_only_hint": true, "class": "read", "checked": false},
       {"name": "cosmos_database_container_item_text-search", "read_only_hint": true, "class": "read", "checked": true},
-      {"name": "cosmos_database_container_item_vector-search", "read_only_hint": true, "class": "read", "checked": true},
+      {"name": "cosmos_database_container_item_vector-search", "read_only_hint": true, "class": "other", "checked": true, "note": "calls an embedding model at an endpoint the agent names: costs money and sends the search text out"},
       {"name": "cosmos_database_container_schema_infer", "read_only_hint": true, "class": "read", "checked": false},
       {"name": "cosmos_list", "read_only_hint": true, "class": "read", "checked": true},
       {"name": "datadog_monitoredresources_list", "read_only_hint": true, "class": "read", "checked": true},

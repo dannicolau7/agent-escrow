@@ -118,7 +118,7 @@ Tool names are split into words (`get_user`, `get-user` and `getUser` all become
 | CRITICAL | delete, drop, destroy, purge, remove, erase, wipe, kill, reset | DESTRUCTIVE |
 | HIGH | rollback, revert, cleanup, unlink, logout, clear, flush | DESTRUCTIVE |
 | HIGH | exec, execute, eval, shell, bash, ssh, psql, kubectl, helm, command, script; `start_process`, `call_aws` | SYSTEM |
-| HIGH | secret, credential, password, token, key (not a keyboard key: `press_key` is MEDIUM), env; one-word forms such as apikey, accesskey, connectionstring, kubeconfig, sas, cookie | SENSITIVE |
+| HIGH | secret, credential, password, token, key (not a keyboard key: `press_key` is MEDIUM), env; one-word forms such as apikey, accesskey, connectionstring, kubeconfig, sas, cookie; `connection_string` as two words | SENSITIVE |
 | HIGH | refund, charge, transfer, pay, withdraw, purchase, payment, invoice, subscription, coupon, price | FINANCIAL |
 | MEDIUM | send, email, notify, publish, post, broadcast | COMMUNICATION |
 | MEDIUM | update, write, push, create, deploy, run, merge | GENERIC_WRITE |
@@ -138,7 +138,7 @@ What the shipped lists pass, measured on 1,492 tools from 48 public MCP server l
 | Mode | Runs without review |
 |---|---|
 | `listed` | 7 tools, all from two servers: `git_status`, `git_log`, `git_diff`, `git_show`, `git_diff_unstaged`, `git_diff_staged` (mcp-server-git) and `directory_tree` (filesystem). Every other call is held, including every read of Linear, Jira, GitHub, Slack, Stripe or Azure, until you add it to `always_allow` |
-| `verbs` (default) | 548 tools: 72% of the 760 plain reads. 212 plain reads (28%) are still held, and none of the 732 tools that write, delete, send, pay, run code, drive a browser or fetch a URL passes |
+| `verbs` (default) | 547 tools: 72% of the 759 plain reads. 212 plain reads (28%) are still held, and none of the 733 tools that write, delete, send, pay, run code, drive a browser or fetch a URL passes |
 
 `test_real_tool_names.py` holds both numbers: zero tools that are not plain reads may pass in either mode, and the share of reads held may not go up.
 

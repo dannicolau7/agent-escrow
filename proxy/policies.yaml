@@ -184,6 +184,8 @@ rules:
               apikey, apikeys, accesskey, accesskeys, accesstoken, accesstokens, authtoken,
               connectionstring, connectionstrings, connstring, kubeconfig, sas, passwd, pwd,
               creds, privatekey, sshkey, cookie, cookies, jwt, passphrase]
+      # ... and as two words: "get_connection_string" (returns the database password).
+      pattern: "(^|_)(connection|conn)_(string|uri|url)s?(_|$)"
       unless_words: [press, keyboard, keypress, hotkey]
       risk_level: HIGH
       category: SENSITIVE
@@ -200,7 +202,9 @@ rules:
       override_read: true
     - words: [refund, charge, transfer, pay, payout, withdraw, deposit, wire,
               purchase, buy, sell, trade, capture, payment, invoice, subscription,
-              coupon, price, dispute, billing, checkout]
+              coupon, price, dispute, billing]
+      # A payment checkout, not "git_checkout" (switching a branch is not a money move).
+      pattern: "(^|_)checkout_(session|link|page)s?(_|$)"
       risk_level: HIGH
       category: FINANCIAL
     - words: [email, mail, message, post, tweet, reply, invite, sms]
@@ -349,6 +353,9 @@ always_hold:
   - {name: get_network_request, risk_level: MEDIUM, category: GENERIC_WRITE}
   # firecrawl-mcp: starts like a search but sends feedback out.
   - {name: firecrawl_search_feedback, risk_level: MEDIUM, category: COMMUNICATION}
+  # @azure/mcp: ends like a search but first sends the search text to an Azure OpenAI
+  # endpoint the agent names (a paid model call, and text leaves to that address).
+  - {name: cosmos_database_container_item_vector-search, risk_level: MEDIUM, category: NETWORK}
 
 # Named tools that are always safe, regardless of rules.
 always_allow:
