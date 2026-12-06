@@ -415,6 +415,9 @@ def test_event_stream_key_is_not_written_to_the_logs(tmp_path, access_log):
         with httpx.stream("GET", f"{s.url}/api/events?api_key=k-viewer", timeout=5.0) as r:
             assert r.status_code == 200  # the key in the URL still works on this path
         assert httpx.get(f"{s.url}/api/events?api_key=wrong-key-value", timeout=5.0).status_code == 403
+        # An encoded parameter name is decoded by the server, so this key works and must be hidden too.
+        with httpx.stream("GET", f"{s.url}/api/events?api%5Fkey=k-viewer", timeout=5.0) as r:
+            assert r.status_code == 200
         assert httpx.post(f"{s.url}/mcp?api_key=k-agent", json={}, timeout=5.0).status_code == 401
         s.rpc("tools/call", {"name": "get_user", "arguments": {}})
     finally:
@@ -426,5 +429,6 @@ def test_event_stream_key_is_not_written_to_the_logs(tmp_path, access_log):
         assert key not in output
     if access_log:
         assert "/api/events?api_key=[redacted]" in output
+        assert "/api/events?api%5Fkey=[redacted]" in output
     else:
         assert "/api/events" not in output

@@ -14,6 +14,7 @@ import re
 import sys
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import unquote_plus
 
 _RESERVED = set(vars(logging.makeLogRecord({})).keys()) | {"message", "asctime"}
 
@@ -34,12 +35,23 @@ class JsonFormatter(logging.Formatter):
         return json.dumps(out, default=str)
 
 
-# A key in a URL query string, as uvicorn's access log would print it.
-_QUERY_SECRET = re.compile(r"(?i)\b(api[_-]?key|token|access_token)=[^&\s\"']*")
+# A name=value pair in a URL query string, as uvicorn's access log would print it.
+# The value runs to the next "&" or space: a key may hold quotes.
+_QUERY_PAIR = re.compile(r"([^=&?\s\"'/]+)=([^&\s]*)")
+# The server decodes a parameter's name before it reads it (api%5Fkey is api_key),
+# so the name is decoded here too before it is compared.
+_SECRET_NAME = re.compile(r"(?i)key|token|secret")
+
+
+def _redact_pair(match: re.Match[str]) -> str:
+    name = match.group(1)
+    if _SECRET_NAME.search(unquote_plus(name)):
+        return f"{name}=[redacted]"
+    return match.group(0)
 
 
 def _redact(value: Any) -> Any:
-    return _QUERY_SECRET.sub(r"\1=[redacted]", value) if isinstance(value, str) else value
+    return _QUERY_PAIR.sub(_redact_pair, value) if isinstance(value, str) else value
 
 
 class RedactQuerySecrets(logging.Filter):

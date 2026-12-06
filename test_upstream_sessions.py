@@ -418,13 +418,21 @@ def _access_record(path: str) -> logging.LogRecord:
         "/mcp?API_KEY=k-viewer-secret",
         "/api/events?token=k-viewer-secret",
         "/api/events?access_token=k-viewer-secret",
+        # The server decodes the name, so an encoded name carries a working key too.
+        "/api/events?api%5Fkey=k-viewer-secret",
+        "/api/events?%61pi_key=k-viewer-secret",
+        "/api/events?x=1&API%5fKEY=k-viewer-secret&y=2",
+        # A key may hold quotes; all of it goes, not just the part before the quote.
+        "/api/events?api_key=k-vie'wer\"-secret&z=3",
+        "/api/events?api_key=k-vie%27wer-secret",
     ],
 )
 def test_access_log_filter_removes_keys_from_urls(path):
     record = _access_record(path)
     assert logs.RedactQuerySecrets().filter(record) is True  # the line is kept, without the key
     line = record.getMessage()
-    assert "k-viewer-secret" not in line
+    assert "k-viewer-secret" not in line and "wer" not in line
+    assert line.endswith(' HTTP/1.1" 200')
     assert "[redacted]" in line and path.split("?")[0] in line
     if "y=2" in path:
         assert "x=1" in line and "y=2" in line
