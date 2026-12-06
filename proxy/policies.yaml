@@ -1,54 +1,202 @@
-version: "3.0"
+version: "4.0"
 
 rules:
-  # A tool is auto-approved only when its FIRST word is one of these verbs and
-  # no mutation rule below matches.  Words are split on _ - . and camelCase,
-  # so "get_user", "get-user" and "getUser" all start with "get".
+  # A tool call runs without review only when its name reads as a plain read.
+  # Words are split on _ - . and camelCase, so "get_user", "get-user" and
+  # "getUser" all start with "get".  One of these must hold:
+  #   a. the FIRST word is one of these verbs                    get_user
+  #   b. the first word is in `read_namespaces` and the SECOND
+  #      word is one of these verbs                              jira_get_issue
+  #   c. the first word is in `read_namespaces` and the LAST
+  #      word is in `trailing_read_verbs`                        storage_account_list
+  # and in every case no chaining word and no `override_read` mutation word
+  # appears anywhere.  A read verb in any other position never counts.
+  #
+  # Left out on purpose: fetch (fetches URLs, so data can leave), query and
+  # execute (run SQL or code), export, download.
   auto_approve_verbs:
     - get
     - list
     - search
     - read
     - describe
+    - find
+    - retrieve
+    - count
+    - show
+    - view
+
+  # Vendor or product words that servers put in front of every tool name
+  # ("linear_getIssues", "API-get-user", "kv_list").  Only the FIRST word of a
+  # name is compared, and one word is skipped.  The word proves nothing by
+  # itself: the rest of the name must still read as a read.  Add the prefix of
+  # your own server here; remove the ones you do not use.
+  read_namespaces:
+    # Product and vendor prefixes
+    - linear
+    - jira
+    - confluence
+    - hubspot
+    - slack
+    - api            # Notion: API-get-user
+    - firecrawl
+    - brave
+    - tavily
+    - qdrant
+    - kubectl
+    - maps
+    # Cloudflare
+    - kv
+    - r2
+    - d1
+    - zones
+    - worker
+    - workers
+    - wrangler
+    - wfp
+    # Azure service namespaces (@azure/mcp --mode all: acr_registry_list, sql_db_get)
+    - acr
+    - advisor
+    - aks
+    - appconfig
+    - applicationinsights
+    - appservice
+    - azurebackup
+    - azureterraform
+    - azureterraformbestpractices
+    - bicepschema
+    - compute
+    - confidentialledger
+    - containerapps
+    - cosmos
+    - datadog
+    - deviceregistry
+    - eventgrid
+    - eventhubs
+    - fileshares
+    - foundryextensions
+    - functionapp
+    - functions
+    - grafana
+    - group
+    - iothub
+    - iotoperations
+    - keyvault
+    - kusto
+    - loadtesting
+    - managedlustre
+    - marketplace
+    - monitor
+    - mysql
+    - optimization
+    - policy
+    - postgres
+    - pricing
+    - quota
+    - redis
+    - resiliency
+    - resourcehealth
+    - role
+    - servicefabric
+    - signalr
+    - sql
+    - sreagent
+    - storage
+    - storagesync
+    - subscription
+    - virtualdesktop
+    - wellarchitectedframework
+    - workbooks
+
+  # Read verbs accepted as the LAST word of a name that starts with a listed
+  # namespace.  "read" and "view" are left out: "mark_read" and "close_view"
+  # are not reads.
+  trailing_read_verbs: [get, list, describe, show, search]
+
+  # For the last-word form only: a name with one of these words after the
+  # namespace is held ("queue_clear_list", "db_lock_get").  Mutation words
+  # below hold it as well.
+  state_words: [append, archive, unarchive, assign, unassign, attach, backup, block, build, bump,
+                call, change, checkout, clear, clone, close, complete, configure, connect,
+                convert, copy, decrement, disable, disconnect, download, duplicate, empty,
+                enable, export, extend, failover, fetch, finalize, flush, follow, fork,
+                generate, increment, install, invoke, join, launch, leave, link, lock, login,
+                make, mark, migrate, mute, new, open, pause, pin, promote, protect, query,
+                rebase, recover, redeploy, refresh, register, reprotect, restart, resume,
+                rotate, scale, share, soft, sort, star, start, stop, store, submit, subscribe,
+                swap, sync, toggle, transition, trigger, unlock, unsubscribe, upgrade]
 
   # Words that chain a second operation onto a read.  Any tool name containing
   # one of these is held, so "get_and_remove_user" can't sneak through.
   chain_words: [and, then, or, also, plus]
 
-  # Mutation rules, evaluated in order; first match wins.
+  # Mutation rules.  Every rule is checked; the matching rule with the highest
+  # risk gives the label (the earlier rule on a tie).
   # `words` match whole words of the tool name (case-insensitive).
-  # `pattern` (optional) is a regex matched against the full name.
+  # `pattern` (optional) is a regex searched in the name, and in the name with
+  # its words joined by "_" (so "executeSql" is also tried as "execute_sql").
   # `override_read: true` makes the rule hold even names that start with a
-  # read verb ("get_user_delete").  Other rules only apply to names that do
-  # NOT start with a read verb, so "read_email" and "get_post" stay reads.
+  # read verb ("get_user_delete").  Other rules only label names that are NOT
+  # reads by rule a or b above, so "read_email" and "get_post" stay reads.
+  # `unless_words` switches the `words` match off when one of them is in the
+  # name, so another rule can give a better label.  Each must be a word of an
+  # `override_read: true` rule, so the name is still held.
   mutations:
     - words: [delete, drop, destroy, truncate, purge, remove, erase, wipe, kill,
               terminate, rm, del, reset, revoke, shutdown, uninstall]
       risk_level: CRITICAL
-      category: DATABASE
+      category: DESTRUCTIVE
       override_read: true
-    # Reads that hand over secrets or a shell, and words that act for someone else.  A name
-    # that starts with a read verb is still held ("get_secret", "list_api_keys", "read_env").
-    - words: [secret, secrets, credential, credentials, password, passwords, token, tokens,
-              key, keys, env, shell, sudo, impersonate]
+    # Undoing, cutting off or throwing away: one step below deleting.
+    - words: [rollback, revert, cleanup, prune, unlink, logout, clear, flush, expire,
+              invalidate, deactivate, unpublish, unregister]
       risk_level: HIGH
-      category: SENSITIVE
+      category: DESTRUCTIVE
       override_read: true
-    # Words that change state even after a read verb ("get_config_set", "read_exec").
-    - words: [write, exec, execute, set, grant, cancel, put, patch]
+    # Tools that run code or commands the caller writes.  Held even behind a read verb.
+    # SQL tools ("run_sql", "query") are not listed: the SQL argument rules below grade
+    # them by the statement, so a SELECT is not shown with the same label as a DROP.
+    - words: [exec, execute, eval, evaluate, shell, sudo, bash, ssh, powershell, subprocess, psql, unsafe]
+      risk_level: HIGH
+      category: SYSTEM
+      override_read: true
+    # Command-line and cluster tools.  "list_commands" and "kubectl_get" stay reads.
+    - words: [kubectl, helm, terminal, command, cmd, script]
+      pattern: "(^|[_.-])(start|spawn|launch|run|interact[_.-]with)[_.-]process|(^|[_.-])(run|start)[_.-](code|command|script|shell)|(^|[_.-])call[_.-](aws|az|gcloud)|(^|[_.-])(aws|az|gcloud)[_.-]cli"
+      risk_level: HIGH
+      category: SYSTEM
+    # Pressing a keyboard key is not handing over a secret key.
+    - words: [press, keyboard, keypress, hotkey]
       risk_level: MEDIUM
       category: GENERIC_WRITE
       override_read: true
-    - words: [refund, charge, transfer, pay, payout, withdraw, deposit, wire,
-              purchase, buy, sell, trade, capture]
+    # Reads that hand over secrets, and words that act for someone else.  A name that
+    # starts with a read verb is still held ("get_secret", "list_api_keys", "read_env").
+    - words: [secret, secrets, credential, credentials, password, passwords, token, tokens,
+              key, keys, env, impersonate]
+      unless_words: [press, keyboard, keypress, hotkey]
       risk_level: HIGH
-      category: FINANCIAL
-    - words: [send, email, mail, notify, message, publish, post, tweet, reply, invite]
+      category: SENSITIVE
+      override_read: true
+    # Words that change state even after a read verb ("get_config_set", "find_replace").
+    - words: [write, set, grant, cancel, put, patch, create, insert, modify, upload, rename,
+              replace, save, apply, approve, add, edit]
+      risk_level: MEDIUM
+      category: GENERIC_WRITE
+      override_read: true
+    - words: [send, notify, publish, broadcast]
       risk_level: MEDIUM
       category: COMMUNICATION
-    - words: [update, write, push, create, insert, modify, edit, upload, set, put,
-              patch, move, rename, merge, commit, deploy, execute, exec, run,
-              apply, approve, grant, add, save, replace, restore, import]
+      override_read: true
+    - words: [refund, charge, transfer, pay, payout, withdraw, deposit, wire,
+              purchase, buy, sell, trade, capture, payment, invoice, subscription,
+              coupon, price, dispute, billing, checkout]
+      risk_level: HIGH
+      category: FINANCIAL
+    - words: [email, mail, message, post, tweet, reply, invite, sms]
+      risk_level: MEDIUM
+      category: COMMUNICATION
+    - words: [update, push, move, merge, commit, deploy, run, restore, import]
       risk_level: MEDIUM
       category: GENERIC_WRITE
 
@@ -98,6 +246,31 @@ argument_rules:
     when:
       "*": {regex: "\\brm\\s+-\\w*[rf]|\\bmkfs|\\bdd\\s+if=|\\b(shutdown|reboot|halt)\\b|\\bchmod\\s+-R\\b|>\\s*/dev/(sd|nvme|disk)|\\b(curl|wget)\\b[^|\\n]{0,500}\\|\\s*(ba|z)?sh\\b|:\\(\\)\\s*\\{"}
 
+  # A tool with a read name that is told to fetch a URL sends data out
+  # (desktop-commander read_file with isUrl: true).
+  - name: read-is-url
+    action: hold
+    risk_level: MEDIUM
+    category: NETWORK
+    when:
+      isUrl: {not_regex: "^\\s*(false|0)?\\s*$"}   # anything that is not plainly false
+
+  - name: read-path-is-url
+    action: hold
+    risk_level: MEDIUM
+    category: NETWORK
+    when:
+      path: {regex: "^\\s*[a-z][a-z0-9+.-]{0,20}://"}
+
+  # "kubectl get secrets" is a read by name and a secret by content.
+  - name: kubectl-secrets
+    action: hold
+    risk_level: HIGH
+    category: SENSITIVE
+    tools: [kubectl_get, kubectl_describe]
+    when:
+      resourceType: {regex: "secret"}
+
   # --- Examples (uncomment and adapt) -------------------------------------
   #
   # Auto-approve read-only SQL on one tool. Prefer a read-only database
@@ -133,13 +306,27 @@ argument_rules:
   #   when:
   #     environment: {in: [prod, production]}
 
+# The two lists below are EXAMPLES.  Most of these names exist on no server you
+# run.  Build your own from your server's tools/list: with
+# ESCROW_AUTO_APPROVE=listed, `always_allow` is the only thing that runs
+# without a person (see README "What the shipped lists pass").
+#
 # Named tools that always require human approval, regardless of rules.
+# An entry is a tool name, or a mapping that gives the label the reviewer sees:
+#   - {name: deploy_one_off_dyno, risk_level: HIGH, category: SYSTEM}
+# A plain name gets the label the mutation rules give it (at least MEDIUM).
 always_hold:
   - execute_code
   - run_command
   - deploy
   - git_reset
   - merge_pr
+  # Heroku: runs any command in a one-off dyno; nothing in the name says so.
+  - {name: deploy_one_off_dyno, risk_level: HIGH, category: SYSTEM}
+  # chrome-devtools-mcp: starts with "get" but can save a body to a file the agent names.
+  - {name: get_network_request, risk_level: MEDIUM, category: GENERIC_WRITE}
+  # firecrawl-mcp: starts like a search but sends feedback out.
+  - {name: firecrawl_search_feedback, risk_level: MEDIUM, category: COMMUNICATION}
 
 # Named tools that are always safe, regardless of rules.
 always_allow:
@@ -148,6 +335,9 @@ always_allow:
   - git_status
   - git_diff
   - git_show
+  - git_diff_unstaged
+  - git_diff_staged
+  - directory_tree
 
 # Fallback for tools not matched by any rule above: always hold.
 default_action: hold

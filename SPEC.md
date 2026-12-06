@@ -61,10 +61,12 @@ Defined in `proxy/config.py` and `proxy/policies.yaml`:
 
 | Risk | Pattern | Category | Action |
 |------|---------|----------|--------|
-| LOW | Prefix: `get_`, `list_`, `search_`, `read_`, `describe_` | READ | AUTO_APPROVE |
-| MEDIUM | `.*send.*`, `.*update.*`, `.*write.*`, `.*push.*` | COMMUNICATION / GENERIC_WRITE | HOLD |
-| HIGH | `.*refund.*`, `.*charge.*`, `.*transfer.*` | FINANCIAL | HOLD |
-| CRITICAL | `.*delete.*`, `.*drop.*`, `.*destroy.*` | DATABASE | HOLD |
+| LOW | A read verb (`get`, `list`, `search`, `read`, `describe`, `find`, …) as the first word, or after a listed namespace | READ | AUTO_APPROVE |
+| MEDIUM | words `send`, `update`, `write`, `push`, … | COMMUNICATION / GENERIC_WRITE | HOLD |
+| HIGH | words `refund`, `charge`, `transfer`, …; `exec`, `shell`, `kubectl`, …; `secret`, `token`, … | FINANCIAL / SYSTEM / SENSITIVE | HOLD |
+| CRITICAL | words `delete`, `drop`, `destroy`, … | DESTRUCTIVE | HOLD |
+
+The full rules are in README → "Risk classification".
 
 Default for unlisted tools: **HOLD** (fail-safe).
 

@@ -31,7 +31,8 @@ fly launch --no-deploy                     # uses the Dockerfile
 fly volumes create escrow_data --size 1
 fly secrets set ESCROW_KEYS='…' MCP_UPSTREAM_URL='…' MCP_UPSTREAM_TOKEN='…' ESCROW_AUDIT_KEY='…'
 # Recommended: ESCROW_AUTO_APPROVE=listed, with the upstream's read-only tools added to
-# always_allow in proxy/policies.yaml. The default trusts tool names to mean what they say.
+# always_allow in proxy/policies.yaml (the shipped list is an example and passes almost nothing
+# real). The default trusts tool names to mean what they say.
 # Optional signed audit checkpoints and approval receipts: mount an Ed25519 key as a file and
 # set ESCROW_AUDIT_SIGNING_KEY to its path (see "Signed checkpoints" and "Approval receipts"
 # in README.md).
@@ -53,7 +54,11 @@ The upstream must speak MCP over Streamable HTTP. Servers that only support stdi
 
 ## Policies
 
-Rules live in `proxy/policies.yaml` and are baked into the image. To change them, edit the file and rebuild (`docker compose up -d --build`), or mount your own file over `/app/proxy/policies.yaml`. Policies are read at startup: an invalid file (unknown key or operator, bad regex, an `allow` argument rule without `tools`) makes the proxy refuse to start, and the error names the rule. See README → "Argument rules".
+Rules live in `proxy/policies.yaml` and are baked into the image. To change them, edit the file and rebuild (`docker compose up -d --build`), or mount your own file over `/app/proxy/policies.yaml`. Policies are read at startup: an invalid file (unknown key or operator, bad regex, an `allow` argument rule without `tools`, a read verb that is also a mutation word, a tool on both `always_hold` and `always_allow`) makes the proxy refuse to start, and the error names the rule. See README → "Argument rules".
+
+The shipped `always_allow`, `always_hold` and `read_namespaces` lists are examples. Before production, list your upstream's tools (`tools/list`) and write your own: put its read-only tools on `always_allow` (needed for `ESCROW_AUTO_APPROVE=listed`, which otherwise holds nearly every call), its dangerous ones on `always_hold` with the risk level a reviewer should see, and its name prefix in `read_namespaces` if you stay on `verbs`. README → "The shipped lists are examples" shows what the shipped lists pass on 48 public servers.
+
+Policy files written for earlier versions still load. Two things changed for them: a held tool is now labelled by the highest-risk matching word list instead of the first, and a file with a misspelt key no longer loads.
 
 ## Operational limits — read before going to production
 
