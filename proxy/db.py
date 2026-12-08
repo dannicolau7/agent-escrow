@@ -70,7 +70,8 @@ def ensure_db() -> None:
                 executed_at      TEXT,
                 hold_mode        TEXT,
                 rpc_payload      TEXT,
-                session_id       TEXT
+                session_id       TEXT,
+                extra_inputs     TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_pending_actions_status ON pending_actions(status);
             CREATE INDEX IF NOT EXISTS idx_pending_actions_created_at ON pending_actions(created_at);
@@ -114,6 +115,7 @@ def ensure_db() -> None:
             "ALTER TABLE pending_actions ADD COLUMN hold_mode TEXT",
             "ALTER TABLE pending_actions ADD COLUMN rpc_payload TEXT",
             "ALTER TABLE pending_actions ADD COLUMN session_id TEXT",
+            "ALTER TABLE pending_actions ADD COLUMN extra_inputs TEXT",
             "ALTER TABLE audit_log ADD COLUMN prev_hash TEXT",
             "ALTER TABLE audit_log ADD COLUMN hash TEXT",
         ):
@@ -148,9 +150,16 @@ def insert_action(
     hold_mode: str = "wait",
     rpc_payload: dict[str, Any] | None = None,
     session_id: str | None = None,
+    extra_inputs: dict[str, Any] | None = None,
 ) -> None:
     """Store a held action.  rpc_payload and session_id are kept so an
-    async-mode action can be sent upstream later, after approval."""
+    async-mode action can be sent upstream later, after approval.
+
+    `extra_inputs` is everything other than `arguments` that will reach the
+    upstream tool if this call is approved (MRTR's `inputResponses` and
+    `requestState`, and the names of any mirrored `Mcp-Param-*` headers), so an
+    approval is an approval of the whole input.  NULL when there is none, which
+    is every call a 2025-era client makes."""
     conn = get_conn()
     with _lock:
         conn.execute(
@@ -158,8 +167,8 @@ def insert_action(
             INSERT INTO pending_actions (
                 id, rpc_id, tool_name, category, risk_level, reason,
                 raw_arguments, status, submitted_by, created_at,
-                hold_mode, rpc_payload, session_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?)
+                hold_mode, rpc_payload, session_id, extra_inputs
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?, ?)
             """,
             (
                 action_id,
@@ -174,6 +183,7 @@ def insert_action(
                 hold_mode,
                 json.dumps(rpc_payload) if rpc_payload is not None else None,
                 session_id,
+                json.dumps(extra_inputs, sort_keys=True) if extra_inputs else None,
             ),
         )
         conn.commit()
@@ -339,6 +349,11 @@ def _decode_row(row: sqlite3.Row) -> dict[str, Any]:
         item["raw_arguments"] = json.loads(item["raw_arguments"])
     except (TypeError, json.JSONDecodeError):
         item["raw_arguments"] = {}
+    # Rows stored before this column existed have no extra inputs.
+    try:
+        item["extra_inputs"] = json.loads(item["extra_inputs"]) if item.get("extra_inputs") else {}
+    except (TypeError, json.JSONDecodeError):
+        item["extra_inputs"] = {}
     return item
 
 

@@ -78,6 +78,7 @@ See **[DEPLOY.md](DEPLOY.md)** for Docker Compose, HTTPS, Fly.io and the operati
 | `ESCROW_HOLD_MODE` | `wait` (default): keep the agent's request open until a human decides. `async`: answer at once with "held as act_…"; the agent calls the `escrow_get_result` tool for the outcome. See [Client timeouts](#client-timeouts) |
 | `ESCROW_REJECTION_STYLE` | How a held call that will not run (rejected, or not reviewed in time) is reported in `wait` mode. `error` (default): a JSON-RPC error; most client libraries raise an exception. `tool_result`: a tool result marked `isError` with the reviewer's reason as text, so the model can read why and carry on. The call does not run either way |
 | `ESCROW_HEARTBEAT_SECONDS` | Wait mode: interval of progress heartbeats on streamed responses (default 15) |
+| `ESCROW_MAX_BODY_BYTES` | Largest request body an agent may POST (default `4194304`, 4 MiB — the official MCP SDK's own limit). A bigger body is refused with HTTP **413** before it is parsed or stored, and audited as `rpc.too_large`. A value under 1024, or one that is not a number, falls back to the default. See [Limits on what an agent can send](#limits-on-what-an-agent-can-send) |
 | `ESCROW_CORS_ORIGINS` | Comma-separated browser origins allowed to call the API (default: same origin; `localhost:3000` in dev) |
 | `ESCROW_POLICY_PATH` | Path to your own policy file. It **replaces** the shipped `proxy/policies.yaml` completely, so start from a copy of that file. Blank: the shipped file. If the named file is missing, unreadable, not a regular file or has any mistake in it, the proxy refuses to start; it never falls back to the shipped file. The path and SHA-256 of the file in use are written to the audit log at startup (`server.started`) |
 | `ESCROW_AUTO_APPROVE` | `verbs` (default): tools on `always_allow`, or whose name reads as a plain read, run without review. `listed`: only tools on `always_allow` do; everything else is held. Use `listed` in production, with your own `always_allow` (the shipped list is an example: see "The shipped lists are examples") |
@@ -278,6 +279,37 @@ Use `async` when your client's request timeout is shorter than your reviewers' t
 - **Other upstream HTTP errors** come back as a JSON-RPC error in an HTTP 200 answer. If the upstream sent a JSON-RPC error, its `code` and `message` are kept (the message is cut to 500 characters); otherwise the error is `-32002 Upstream HTTP error: <status>`. Upstream error bodies that are not JSON-RPC errors are never passed on.
 - **Ending a session.** `DELETE /mcp` with `Mcp-Session-Id` is forwarded so a stateful upstream can free the session. Only the session headers and `MCP_UPSTREAM_TOKEN` go upstream. The answer is the upstream's status with no body: 2xx, 404 (no such session) or 405 (the upstream does not let clients end sessions); anything else is 502, and a timeout is 504. With `ESCROW_AGENT_SIGNATURES=required` the DELETE must be signed like any other request; the signer forwards only POST today, so through it sessions end by the upstream's own timeout.
 
+## Mirrored headers (MCP 2026-07-28)
+
+From MCP revision `2026-07-28` a client copies parts of the JSON-RPC body into HTTP headers on every POST: `Mcp-Method` (the `method`), `Mcp-Name` (`params.name`, or `params.uri` for `resources/read`) and `Mcp-Param-{Name}` for a tool argument the server annotated `x-mcp-header`. The specification requires a server that reads the body to refuse a request whose headers disagree with it, because a load balancer, WAF or router may route on the header while the server runs the body.
+
+The proxy always classifies risk from the **body**, so a header cannot fool it — but it can fool whatever sits in front of or behind it, so a disagreement in a header the proxy can check is treated as a bypass attempt.
+
+**`Mcp-Method` and `Mcp-Name` are validated.** The proxy knows exactly what they mirror, and they are what a router would route on.
+
+- A `Mcp-Method` or `Mcp-Name` that does not match the body (after decoding the `=?base64?…?=` sentinel) is refused with HTTP **400** and JSON-RPC error **`-32020`** naming the header, and audited as `rpc.header_mismatch`. Nothing is held and nothing runs. `Mcp-Name: get_user` over a body calling `delete_user` is the case this exists for.
+- A value that is too long, holds a control character, carries a malformed or non-UTF-8 sentinel, mirrors a body value of a type that cannot be mirrored (an object, an array, a float), or is sent twice with two different values, is refused the same way. Integers are compared numerically (`42.0` matches `42`); header *names* are case-insensitive, method names as *values* are not.
+- **Fail closed on the version.** If a mirrored header is present but `MCP-Protocol-Version` is absent or names a revision older than `2026-07-28`, the request is refused rather than trusted or ignored, as the specification tells intermediaries to do. Revisions are dates, so they are compared as `YYYY-MM-DD`; a value that is not that shape is refused.
+- Requests with **no** mirrored header — every 2025-era client today — are unaffected.
+- Upstream, `Mcp-Method` and `Mcp-Name` are **minted from the body the proxy is sending**, never copied from the agent's request, so the upstream never sees a disagreement of the proxy's making.
+
+**`Mcp-Param-*` is forwarded unchanged and otherwise ignored.** It is *not* validated against the body, and an intermediary cannot validate it: `Mcp-Param-{Name}` carries the tool's `x-mcp-header` annotation, an RFC 9110 token that is usually **not** the property's name (`x-mcp-header: "User-Id"` on an argument `user_id`) and may annotate a nested property. Mapping the token to a property needs the tool's `inputSchema`, which the proxy does not have — so the component that must check these headers is the upstream server, which does. The specification agrees: "Intermediate servers that do not recognize an `Mcp-Param-{Name}` header MUST forward it and otherwise ignore it." Nothing is lost: the proxy's own decision comes from the body's tool name and arguments and never from `Mcp-Param`.
+
+- The one thing still refused is a `Mcp-Param-*` **value that cannot be forwarded verbatim** — one carrying CR, LF, NUL or another control character, or leading/trailing whitespace. Those are not a valid HTTP field value (a conformant client encodes them with the sentinel), and passing them on would be header splitting.
+- If you run a **header-routing intermediary in front of the proxy** — routing, rate-limiting or authorising by tenant on `Mcp-Param-*` — it must not trust those headers: nothing between the client and the upstream has checked them. Route on something you can verify, or terminate the routing decision at a component that holds the schema.
+- `Mcp-Param-*` headers are reviewer-visible only by name (`extra_inputs.mirrored_param_headers`). The authoritative copy of every argument is the body's `arguments`, which is what is stored and classified.
+- A call that brings input the classifier has not seen (`params.inputResponses` or `params.requestState`, from the new multi-round tool requests) is never auto-approved, and everything that would reach the tool besides `arguments` is recorded with the action (`extra_inputs`) and in the `action.created` audit entry, so an approval is an approval of what will actually run. Large values are recorded as a bounded summary — see below.
+
+Full 2026-07-28 support is **not** enabled: `server/discover` is still refused, so a modern client falls back to the 2025 `initialize` handshake, which works. See `ROADMAP.md` for the open questions that gates.
+
+## Limits on what an agent can send
+
+An agent chooses its own request body, and two things the proxy keeps are written where they cannot be taken back: the action row a reviewer reads, and the hash-chained `audit_log`, whose rows are never deleted.
+
+- **Body size.** A POST (or DELETE) to `/mcp` larger than `ESCROW_MAX_BODY_BYTES` (default 4 MiB) is refused with HTTP **413** and audited as `rpc.too_large`. The body is cut off as it arrives — before the signature check, the JSON parse, the classifier, the queue and the audit detail — so an oversized call costs nothing but the bytes already in flight. A client that declares a too-large `Content-Length` is refused without sending a byte of it. Nothing in the refusal repeats the body.
+- **Bounded record of extra input.** `params.inputResponses` and `params.requestState` are agent-chosen and can fill the whole body. Up to 4 KiB of canonical JSON each is stored and audited verbatim; above that, what is kept is a fixed-size summary — `sha256` of the value's canonical JSON, its size in bytes, and its top-level keys (at most 50, truncated) or list length. The digest is of the whole value, so an approval still covers one exact input, and the **full value reaches the upstream unchanged** once a human approves it. The call is still held either way: the classifier never sees this input, so it is never auto-approved.
+- **Still open:** any agent can push a call that would normally be auto-approved into the review queue just by attaching a `requestState`. That is fail-closed (nothing runs without a human), but it is an amplification lever against reviewers. A per-agent hold-rate limit is the remaining mitigation; see `ROADMAP.md`. The stored `rpc_payload` of a held call (needed to run it later in `async` mode) is still the whole body, now bounded by `ESCROW_MAX_BODY_BYTES`.
+
 ## Audit log
 
 Every hold, decision, timeout, withdrawal by the agent, auto-approved call, forwarded read, refused method, ended session and execution outcome (including "outcome unknown") is written to `audit_log`. Rows are hash-chained (HMAC-SHA256 with `ESCROW_AUDIT_KEY`), so editing or deleting a row is detected by `/api/audit/verify`. Without `ESCROW_AUDIT_KEY` the chain still detects edits, but someone with database access could rebuild it.
@@ -393,6 +425,7 @@ agent-escrow/
 │   ├── auth.py           # API keys and roles
 │   ├── agent_identity.py # Agent signing keys and signature checks
 │   ├── signer.py         # Local signer that runs beside an agent
+│   ├── mirrored_headers.py # MCP 2026-07-28 header/body validation
 │   ├── config.py         # Risk classifier
 │   ├── arg_rules.py      # Argument rules (hold/allow on arguments)
 │   ├── policies.yaml     # Classification rules

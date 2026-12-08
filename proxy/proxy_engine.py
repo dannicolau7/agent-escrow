@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import uuid
 from typing import Any
 
-from . import db, settings
+from . import db, mirrored_headers, settings
 from .config import classify_tool_call
 from .events import broadcast
 from .forwarder import forward_full
@@ -223,6 +224,80 @@ def _held_result(rpc_id: Any, action_id: str, tool_name: str, risk_level: str) -
     }
 
 
+# `inputResponses` and `requestState` are chosen by the agent and bounded only by
+# the request body limit (`settings.max_body_bytes`), so storing them verbatim lets
+# one call write megabytes into the action row *and* into the hash-chained audit
+# log, which is never deleted.  Over this many bytes of canonical JSON only a
+# bounded summary is kept.  4 KiB is far more than a real multi-round answer
+# ("yes", a chosen option, a short opaque token) and small enough that a flood of
+# them cannot grow the audit log out of proportion.
+_MAX_STORED_EXTRA_BYTES = 4096
+# Ceilings on the summary itself: the keys of a large object are agent-chosen too.
+_MAX_SUMMARY_KEYS = 50
+_MAX_SUMMARY_KEY_CHARS = 64
+
+
+def _bounded(value: Any) -> Any:
+    """`value` itself when it is small, otherwise a fixed-size description of it.
+
+    The digest is taken over the canonical JSON encoding (keys sorted, no
+    whitespace) of the value that will be forwarded, so an approval of the
+    summary is an approval of exactly one input: the same value always gives the
+    same digest, and no other value gives that digest.  Only what is *recorded*
+    is shortened — the full value still reaches the upstream unchanged, from the
+    payload being forwarded.
+    """
+    raw = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+    if len(raw) <= _MAX_STORED_EXTRA_BYTES:
+        return value
+    summary: dict[str, Any] = {
+        "elided": True,
+        "type": type(value).__name__,
+        "bytes": len(raw),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+    }
+    if isinstance(value, dict):
+        summary["keys"] = [str(key)[:_MAX_SUMMARY_KEY_CHARS] for key in sorted(map(str, value))[:_MAX_SUMMARY_KEYS]]
+        summary["key_count"] = len(value)
+    elif isinstance(value, list):
+        summary["items"] = len(value)
+    return summary
+
+
+def _extra_inputs(params: dict, forward_headers: dict | None) -> dict:
+    """Everything besides `arguments` that would reach the upstream tool.
+
+    MCP 2026-07-28 sends the rest of a tool's input on a *later* request as
+    `params.inputResponses` and `params.requestState` (multi-round tool
+    requests), and an `x-mcp-header` argument also travels as an `Mcp-Param-*`
+    header.  A reviewer approves one exact call, so all of that is recorded with
+    the action, not only `arguments`.
+
+    Only the *names* of the param headers are recorded.  Their values are not
+    validated against the body and cannot be (`mirrored_headers`: the token is an
+    `x-mcp-header` annotation, not a property name), so the authoritative copy of
+    every argument is `arguments` itself, which is already stored; the names say
+    that the call came from a 2026-era client and which annotated arguments it
+    carried.
+
+    A large `inputResponses` or `requestState` is recorded as a bounded summary
+    (see `_bounded`); the call is still held, and the full value still goes
+    upstream if a human approves it.
+    """
+    extra: dict[str, Any] = {}
+    for field in ("inputResponses", "requestState"):
+        if field in params:
+            extra[field] = _bounded(params[field])
+    param_headers = sorted(
+        name
+        for name in mirrored_headers.mirrored_names((forward_headers or {}).items())
+        if name.startswith(mirrored_headers.PARAM_PREFIX)
+    )
+    if param_headers:
+        extra["mirrored_param_headers"] = param_headers
+    return extra
+
+
 def _session_headers(forward_headers: dict | None) -> dict:
     lower = {k.lower(): v for k, v in (forward_headers or {}).items()}
     return {k: lower[k] for k in ("mcp-session-id", "mcp-protocol-version") if k in lower}
@@ -256,14 +331,23 @@ async def process_mcp_call(
     reason = reason or "No justification provided by agent."
 
     classification = classify_tool_call(tool_name, tool_args)
+    extra_inputs = _extra_inputs(params, forward_headers)
+    # Fail closed: the classifier only reads `arguments`.  A call that carries
+    # input it has never seen (`inputResponses` / `requestState`) is held for a
+    # human instead of being auto-approved.  See ROADMAP.md, "Protocol 2026-07-28".
+    if classification["action"] == "AUTO_APPROVE" and (
+        "inputResponses" in extra_inputs or "requestState" in extra_inputs
+    ):
+        classification = {**classification, "action": "HOLD", "rule": "unclassified-extra-inputs"}
     matched_rule = {"rule": classification["rule"]} if "rule" in classification else {}
+    extra_detail = {"extra_inputs": extra_inputs} if extra_inputs else {}
 
     if classification["action"] == "AUTO_APPROVE":
         db.insert_audit_log(
             "action.auto_approved",
             actor=submitted_by,
             ip_address=ip_address,
-            detail={"tool_name": tool_name, "arguments": tool_args, **matched_rule},
+            detail={"tool_name": tool_name, "arguments": tool_args, **extra_detail, **matched_rule},
         )
         return await _execute(None, payload, forward_headers, tool_name, submitted_by, ip_address, outcome)
 
@@ -289,6 +373,7 @@ async def process_mcp_call(
             hold_mode=hold_mode,
             rpc_payload=payload,
             session_id=session.get("mcp-session-id"),
+            extra_inputs=extra_inputs or None,
         )
         db.insert_audit_log(
             "action.created",
@@ -300,6 +385,7 @@ async def process_mcp_call(
                 "risk_level": classification["risk_level"],
                 "category": classification["category"],
                 "hold_mode": hold_mode,
+                **extra_detail,
                 **matched_rule,
             },
         )

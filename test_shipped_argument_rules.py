@@ -20,6 +20,7 @@ import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 
 import proxy.forwarder as forwarder_module
+from conftest import machine_baseline
 from proxy import arg_rules, config, db
 from proxy.arg_rules import path_forms, sql_code
 from proxy.config import classify_tool_call, load_policy
@@ -880,11 +881,14 @@ def test_shipped_rules_stay_fast_on_hostile_arguments():
         "curl " * 20_000,
         "| " * 50_000,
     ]
+    # 70 baselines is 5 s on the machine this limit was set on; a slower runner gets
+    # proportionally more (conftest.machine_baseline).
+    limit = 70 * machine_baseline()
     start = time.monotonic()
     for text in attacks:
         classify_tool_call("read_query", {"query": text, "path": text})
         classify_tool_call("start_process", {"command": text, "paths": [text]})
-    assert time.monotonic() - start < 5
+    assert time.monotonic() - start < limit
 
 
 def test_path_forms_cover_each_spelling_once():

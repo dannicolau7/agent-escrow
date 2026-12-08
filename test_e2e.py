@@ -17,7 +17,10 @@ import time
 from pathlib import Path
 
 import httpx
+import httpx2
 import pytest
+from mcp.client.client import Client
+from mcp.client.streamable_http import streamable_http_client
 
 pytestmark = pytest.mark.e2e
 
@@ -609,6 +612,66 @@ def test_delete_ends_the_session_upstream(stack):
 
     events = [row["event_type"] for row in stack.api("GET", "/api/audit", "k-viewer").json()]
     assert events.count("session.ended") == 1 and events.count("session.end_failed") == 1
+
+
+async def test_the_official_client_on_2026_07_28_is_not_refused_for_its_param_headers(stack):
+    """A conformant 2026-era client, driven by the official SDK pinned to that revision.
+
+    The fake upstream annotates `get_user`'s `user_id` with `x-mcp-header:
+    "User-Id"` and its nested `filter.path` with "Path", so the SDK mirrors them
+    into `Mcp-Param-User-Id` and `Mcp-Param-Path` — tokens that are not argument
+    names.  This exact call used to be answered HTTP 400 / -32020 ("header
+    mirrors an argument the body does not contain"), which no conformant client
+    can avoid.  It must now succeed, and the headers must reach the upstream
+    unchanged, because the upstream is the component holding the `inputSchema`.
+    """
+    http = httpx2.AsyncClient(headers={"authorization": "Bearer k-agent"}, timeout=30.0)
+    transport = streamable_http_client(f"{stack.url}/mcp", http_client=http)
+    async with Client(server=transport, mode="2026-07-28", cache=None) as client:
+        assert client.protocol_version == "2026-07-28"
+        # The client needs the `inputSchema` to know which arguments to mirror.
+        assert {"get_user", "delete_user"} <= {t.name for t in (await client.list_tools()).tools}
+        result = await client.call_tool("get_user", {"user_id": "u1", "filter": {"path": "/etc"}})
+    assert "fake upstream ran get_user" in result.content[0].text
+    assert not result.is_error
+
+    # The client sends other requests of its own (it refreshes the tool list), so
+    # pick out the tools/call rather than trusting whichever was last.
+    async with httpx.AsyncClient(timeout=10.0) as probe:
+        upstream_saw = (await probe.get(f"{stack.upstream_url}/_requests")).json()
+    seen_calls = [r for r in upstream_saw if r["payload"].get("method") == "tools/call"]
+    assert len(seen_calls) == 1
+    seen = seen_calls[0]["mirrored_headers"]
+    assert seen["mcp-param-user-id"] == "u1"
+    assert seen["mcp-param-path"] == "/etc"
+    # And the two headers the proxy does validate are minted from the body it sent.
+    assert seen["mcp-method"] == "tools/call"
+    assert seen["mcp-name"] == "get_user"
+    # Nothing was refused on the way.
+    events = [row["event_type"] for row in stack.api("GET", "/api/audit", "k-viewer").json()]
+    assert "rpc.header_mismatch" not in events
+
+    # The bypass this validation exists for is still closed, for the same client's
+    # transport: the body calls delete_user while the header says get_user.
+    async with httpx.AsyncClient(timeout=10.0) as agent:
+        bypass = await agent.post(
+            f"{stack.url}/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {"name": "delete_user", "arguments": {}},
+            },
+            headers={
+                "authorization": "Bearer k-agent",
+                "mcp-protocol-version": "2026-07-28",
+                "mcp-method": "tools/call",
+                "mcp-name": "get_user",
+            },
+        )
+    assert bypass.status_code == 400
+    assert bypass.json()["error"]["code"] == -32020
+    assert stack.api("GET", "/api/pending", "k-viewer").json() == []
 
 
 def test_slow_tool_is_reported_as_outcome_unknown_and_did_run(tmp_path):

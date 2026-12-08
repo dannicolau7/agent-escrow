@@ -29,6 +29,26 @@ def hold_timeout() -> float:
         return 300.0
 
 
+DEFAULT_MAX_BODY_BYTES = 4 * 1024 * 1024
+
+
+def max_body_bytes() -> int:
+    """Largest request body an agent may POST (ESCROW_MAX_BODY_BYTES).
+
+    4 MiB by default: the official Python MCP SDK's own limit, and what the real
+    MCP servers in our trials answer 413 for.  Without a limit an agent can write
+    a body of any size into the action row *and* into the hash-chained audit log,
+    which is never deleted.  A value below 1 KiB, or one that is not a number, is
+    a configuration mistake and falls back to the default rather than wedging
+    every request.
+    """
+    try:
+        value = int(os.environ.get("ESCROW_MAX_BODY_BYTES", str(DEFAULT_MAX_BODY_BYTES)))
+    except ValueError:
+        return DEFAULT_MAX_BODY_BYTES
+    return value if value >= 1024 else DEFAULT_MAX_BODY_BYTES
+
+
 def hold_mode() -> str:
     """How a held tools/call is answered.
 
