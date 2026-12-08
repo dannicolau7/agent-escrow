@@ -73,7 +73,7 @@ See **[DEPLOY.md](DEPLOY.md)** for Docker Compose, HTTPS, Fly.io and the operati
 | `ESCROW_API_KEY` | Legacy single key, treated as `admin` |
 | `MCP_UPSTREAM_URL` | Streamable HTTP endpoint of the real MCP server |
 | `MCP_UPSTREAM_TOKEN` | Sent upstream as `Authorization: Bearer …` (the agent's escrow key is never forwarded) |
-| `MCP_UPSTREAM_TIMEOUT` | Seconds to wait for the upstream (default 30) |
+| `MCP_UPSTREAM_TIMEOUT` | Seconds to wait for the upstream (default 30). Set it above your slowest tool: a call that is sent and gets no answer in this time is recorded as **outcome unknown**, because it may still have run. See [Upstream errors and unknown outcomes](#upstream-errors-and-unknown-outcomes) |
 | `ESCROW_HOLD_TIMEOUT` | Seconds an action waits for review before auto-rejection (default 300) |
 | `ESCROW_HOLD_MODE` | `wait` (default): keep the agent's request open until a human decides. `async`: answer at once with "held as act_…"; the agent calls the `escrow_get_result` tool for the outcome. See [Client timeouts](#client-timeouts) |
 | `ESCROW_REJECTION_STYLE` | How a held call that will not run (rejected, or not reviewed in time) is reported in `wait` mode. `error` (default): a JSON-RPC error; most client libraries raise an exception. `tool_result`: a tool result marked `isError` with the reviewer's reason as text, so the model can read why and carry on. The call does not run either way |
@@ -96,7 +96,7 @@ See **[DEPLOY.md](DEPLOY.md)** for Docker Compose, HTTPS, Fly.io and the operati
 | approver | | ✓ | ✓ | |
 | admin | ✓ | ✓ | ✓ | ✓ |
 
-Send keys as `Authorization: Bearer <key>` or `X-Api-Key: <key>`. `?api_key=` is accepted only on `/api/events` (EventSource can't send headers).
+Send keys as `Authorization: Bearer <key>` or `X-Api-Key: <key>`. `?api_key=` is accepted only on `/api/events` (EventSource can't send headers). So that this key never reaches the logs, the proxy runs without uvicorn's access log (`--no-access-log`), and removes keys from URLs if the access log is turned on anyway.
 
 ## Risk classification
 
@@ -179,9 +179,10 @@ Shipped rules hold destructive SQL (`DROP`, `DELETE`, … → CRITICAL; `INSERT`
 | Method | Path | Role | Description |
 |---|---|---|---|
 | `POST` | `/mcp` | agent | JSON-RPC 2.0 entry point for agents |
+| `DELETE` | `/mcp` | agent | End the MCP session named in `Mcp-Session-Id`. Forwarded upstream and audited (`session.ended` / `session.end_failed`) |
 | `GET` | `/api/pending` | viewer | Actions waiting for review |
 | `POST` | `/api/resolve` | approver | Approve or reject: `{"action_id", "decision": "APPROVED"\|"REJECTED", "rejection_reason"}` |
-| `GET` | `/api/history?limit=20` | viewer | Resolved actions, with execution outcome |
+| `GET` | `/api/history?limit=20` | viewer | Resolved actions, with execution outcome (`execution_status`: `SUCCEEDED`, `FAILED` or `UNKNOWN`) |
 | `GET` | `/api/events` | viewer | Server-Sent Events: `action_added`, `action_resolved` |
 | `GET` | `/api/audit` | viewer | Audit log (filter by `action_id`, `event_type`) |
 | `GET` | `/api/audit/export?format=csv\|jsonl&since=&until=` | admin | Download the audit log with hashes |
@@ -239,9 +240,16 @@ Many MCP clients give up on a request after about 60 seconds; a human review can
 
 Use `async` when your client's request timeout is shorter than your reviewers' typical response time.
 
+## Upstream errors and unknown outcomes
+
+- **Outcome unknown.** If an approved call is sent upstream and no answer comes within `MCP_UPSTREAM_TIMEOUT`, nobody knows whether it ran. A slow refund may have gone through. It is recorded as `execution_status: UNKNOWN` (audit event `action.execution_unknown`, metric `escrow_executions_total{result="UNKNOWN"}`), not `FAILED`, and the dashboard shows "sent, outcome unknown". The agent gets error `-32001` whose message says the outcome is unknown and not to retry blindly; for a held call `error.data` is `{"escrow_execution": "UNKNOWN", "action_id": …}`. In `async` mode `escrow_get_result` reports `execution: "UNKNOWN"`. The proxy never sends the call again by itself. A call that could not be sent at all (no connection) is `FAILED`.
+- **Session gone.** When the upstream answers a request that carries `Mcp-Session-Id` with HTTP 404, the client gets HTTP 404 too, so it knows to initialize again.
+- **Other upstream HTTP errors** come back as a JSON-RPC error in an HTTP 200 answer. If the upstream sent a JSON-RPC error, its `code` and `message` are kept (the message is cut to 500 characters); otherwise the error is `-32002 Upstream HTTP error: <status>`. Upstream error bodies that are not JSON-RPC errors are never passed on.
+- **Ending a session.** `DELETE /mcp` with `Mcp-Session-Id` is forwarded so a stateful upstream can free the session. Only the session headers and `MCP_UPSTREAM_TOKEN` go upstream. The answer is the upstream's status with no body: 2xx, 404 (no such session) or 405 (the upstream does not let clients end sessions); anything else is 502, and a timeout is 504. With `ESCROW_AGENT_SIGNATURES=required` the DELETE must be signed like any other request; the signer forwards only POST today, so through it sessions end by the upstream's own timeout.
+
 ## Audit log
 
-Every hold, decision, timeout, withdrawal by the agent, auto-approved call, forwarded read, refused method and execution outcome (including "interrupted, outcome unknown") is written to `audit_log`. Rows are hash-chained (HMAC-SHA256 with `ESCROW_AUDIT_KEY`), so editing or deleting a row is detected by `/api/audit/verify`. Without `ESCROW_AUDIT_KEY` the chain still detects edits, but someone with database access could rebuild it.
+Every hold, decision, timeout, withdrawal by the agent, auto-approved call, forwarded read, refused method, ended session and execution outcome (including "outcome unknown") is written to `audit_log`. Rows are hash-chained (HMAC-SHA256 with `ESCROW_AUDIT_KEY`), so editing or deleting a row is detected by `/api/audit/verify`. Without `ESCROW_AUDIT_KEY` the chain still detects edits, but someone with database access could rebuild it.
 
 ### Signed checkpoints
 

@@ -54,6 +54,20 @@ If an agent's run ends whenever a reviewer says no, set `ESCROW_REJECTION_STYLE=
 
 The upstream must speak MCP over Streamable HTTP. Servers that only support stdio need an HTTP bridge in front of them (for example `mcp-proxy` / `supergateway`).
 
+A stateful bridge keeps one server process per session. The proxy forwards the client's `DELETE /mcp` so the bridge can free it when the agent closes the session. Agents that never close their session, and agents behind the signer (which forwards only POST), leave it to the bridge's own timeout, so set a short one (for example `supergateway --sessionTimeout`).
+
+**Slow tools.** Set `MCP_UPSTREAM_TIMEOUT` (default 30 s) above your slowest tool. An upstream that answers in plain JSON sends nothing until the tool has finished, so a 35-second tool hits the default. A call that was sent and got no answer in time is recorded as **outcome unknown**, not failed: it may have run. Check the real system before approving the same call again.
+
+## Logs
+
+The proxy writes one JSON line per event to stdout. Uvicorn's access log is off (`--no-access-log` in the image, `access_log=False` in `python -m proxy`), because it prints the full URL and the dashboard's event stream sends its key as `/api/events?api_key=…`. If you start uvicorn yourself, keep both flags:
+
+```bash
+uvicorn proxy.main:app --host 0.0.0.0 --port 4000 --workers 1 --proxy-headers --no-access-log --timeout-graceful-shutdown 5
+```
+
+If the access log is on anyway, the proxy replaces the key with `[redacted]` before the line is written. A TLS proxy in front (Caddy, nginx, a load balancer) has its own access log: turn off query-string logging there, or strip `api_key` from it.
+
 ## Policies
 
 Rules live in `proxy/policies.yaml` and are baked into the image. To change them, edit the file and rebuild (`docker compose up -d --build`), or mount your own file over `/app/proxy/policies.yaml`. Policies are read at startup: an invalid file (unknown key or operator, bad regex, an `allow` argument rule without `tools`, a read verb that is also a mutation word, a tool on both `always_hold` and `always_allow`) makes the proxy refuse to start, and the error names the rule. See README → "Argument rules".

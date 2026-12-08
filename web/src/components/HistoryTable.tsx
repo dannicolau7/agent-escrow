@@ -61,8 +61,11 @@ export default function HistoryTable({ items }: { items: EscrowAction[] }) {
                     </span>
                   )}
                   {approved && item.execution_status === 'UNKNOWN' && (
-                    <span className="ml-2 text-xs font-normal text-amber-400" title={item.execution_result ?? ''}>
-                      · interrupted, outcome unknown
+                    <span
+                      className="ml-2 text-xs font-normal text-amber-400"
+                      title="Sent to the tool, but no answer came back: it timed out, or the proxy was interrupted. It may have run: check before approving it again."
+                    >
+                      · sent, outcome unknown
                     </span>
                   )}
                   {approved && item.execution_status === 'SUCCEEDED' && (

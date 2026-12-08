@@ -38,4 +38,7 @@ EXPOSE 4000
 # --timeout-graceful-shutdown: held requests would otherwise keep the server
 # alive for the whole hold timeout on restart; after 5 s they are cancelled,
 # marked REJECTED and the agent's connection is closed.
-CMD ["uvicorn", "proxy.main:app", "--host", "0.0.0.0", "--port", "4000", "--workers", "1", "--proxy-headers", "--timeout-graceful-shutdown", "5"]
+# --no-access-log: the access log records the full query string, and the
+# dashboard's event stream sends its key as /api/events?api_key=.  Keys must
+# not reach the logs.  The app writes its own structured log lines.
+CMD ["uvicorn", "proxy.main:app", "--host", "0.0.0.0", "--port", "4000", "--workers", "1", "--proxy-headers", "--no-access-log", "--timeout-graceful-shutdown", "5"]

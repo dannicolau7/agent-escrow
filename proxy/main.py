@@ -16,7 +16,7 @@ from . import agent_identity, db, logs, safe_json, settings
 from .auth import api_key_middleware, require_agent
 from .config import classify_tool_call, load_policy
 from .events import broadcast
-from .forwarder import forward_full
+from .forwarder import end_session, forward_full
 from .logs import log
 from .notifications import notify_agent_signature, schedule
 from .proxy_engine import (
@@ -105,7 +105,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins(),
     allow_credentials=False,  # auth uses headers, never cookies
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "X-Api-Key", "Content-Type", "Mcp-Session-Id", "Mcp-Protocol-Version"],
     expose_headers=["Mcp-Session-Id"],
 )
@@ -225,7 +225,7 @@ async def handle_mcp(request: Request):
         body = result.body
         if method == "tools/list" and settings.hold_mode() == "async":
             body = _with_result_tool(body)
-        return JSONResponse(body, headers=result.headers)
+        return JSONResponse(body, status_code=result.status_code, headers=result.headers)
 
     params = payload.get("params")
     if not isinstance(params, dict):
@@ -241,11 +241,13 @@ async def handle_mcp(request: Request):
     if params["name"] == RESULT_TOOL:
         return get_result(rpc_id, (args or {}).get("action_id"), submitter, getattr(request.state, "role", ""))
 
+    outcome: dict = {}
     call = process_mcp_call(
         payload,
         forward_headers=dict(request.headers),
         submitted_by=submitter,
         ip_address=client_ip,
+        outcome=outcome,
     )
 
     # Wait mode + a client that accepts SSE + a call that will be held:
@@ -263,7 +265,7 @@ async def handle_mcp(request: Request):
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
-    return await _answer_unless_client_gone(request, call)
+    return await _answer_unless_client_gone(request, call, outcome)
 
 
 async def _client_gone(request: Request) -> None:
@@ -274,7 +276,7 @@ async def _client_gone(request: Request) -> None:
             return
 
 
-async def _answer_unless_client_gone(request: Request, call):
+async def _answer_unless_client_gone(request: Request, call, outcome: dict | None = None):
     """Plain-JSON answer to a tool call, given up as soon as the client disconnects.
 
     Cancelling the call rejects it if it is still on hold, exactly as on the SSE path.  A
@@ -289,11 +291,58 @@ async def _answer_unless_client_gone(request: Request, call):
             await asyncio.wait({task})
         if task.cancelled():
             return Response(status_code=204)  # nobody is there to read it
-        return task.result()
+        # 404 from the upstream on a call with a session id: the session is gone and
+        # the client must see the status to know it has to initialize again.
+        return JSONResponse(task.result(), status_code=(outcome or {}).get("http_status", 200))
     finally:
         gone.cancel()
         if not task.done():
             task.cancel()
+
+
+# A session id is an opaque token of visible ASCII (MCP spec).  The length cap is ours.
+_MAX_SESSION_ID_CHARS = 512
+
+
+@app.delete("/mcp", dependencies=[Depends(require_agent)])
+async def end_mcp_session(request: Request):
+    """End an MCP session: forward the client's DELETE to the upstream.
+
+    Without this a stateful upstream keeps every session (and whatever it
+    started for it) until its own timeout.  Only the session headers and
+    MCP_UPSTREAM_TOKEN go upstream; nothing from the upstream's answer comes
+    back except its status.
+    """
+    raw = await request.body()
+    refusal = _check_agent_signature(request, raw)
+    if refusal is not None:
+        return refusal
+
+    session_id = request.headers.get("mcp-session-id", "")
+    if (
+        not session_id
+        or len(session_id) > _MAX_SESSION_ID_CHARS
+        or not all(0x21 <= ord(ch) <= 0x7E for ch in session_id)
+    ):
+        return JSONResponse(status_code=400, content={"detail": "DELETE /mcp needs a valid Mcp-Session-Id header."})
+
+    actor = getattr(request.state, "key_label", None)
+    client_ip = request.client.host if request.client else None
+    result = await end_session(dict(request.headers))
+    ended = 200 <= result.status_code < 300
+    db.insert_audit_log(
+        "session.ended" if ended else "session.end_failed",
+        actor=actor,
+        ip_address=client_ip,
+        detail={"session_id": session_id, "upstream_status": result.upstream_status, "status": result.status_code},
+    )
+    log.info(
+        "session.ended" if ended else "session.end_failed",
+        extra={"actor": actor, "upstream_status": result.upstream_status, "status": result.status_code},
+    )
+    if ended:
+        return Response(status_code=result.status_code)
+    return JSONResponse(status_code=result.status_code, content={"detail": result.detail})
 
 
 def _with_result_tool(body: dict) -> dict:
