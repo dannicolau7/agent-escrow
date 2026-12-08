@@ -10,6 +10,7 @@ ESCROW_MODE
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 
 def mode() -> str:
@@ -116,6 +117,21 @@ def rejection_style() -> str:
     return style if style in REJECTION_STYLES else "error"
 
 
+def policy_path() -> Path | None:
+    """The operator's own policy file (ESCROW_POLICY_PATH), or None for the shipped one.
+
+    The named file replaces the shipped policy completely.  If it is missing, unreadable or
+    has a mistake in it the proxy refuses to start; it never falls back to the shipped file.
+    """
+    raw = os.environ.get("ESCROW_POLICY_PATH", "").strip()
+    if not raw:
+        return None
+    try:
+        return Path(raw).expanduser()
+    except RuntimeError:  # "~nobody/policy.yaml": no such user
+        return Path(raw)  # not a file that exists, so loading it refuses
+
+
 def public_authority() -> str:
     """The host agents sign, when it is not the Host header this process sees.
 
@@ -159,6 +175,14 @@ def validate_startup() -> None:
     try:
         checkpoint.validate_startup()
     except checkpoint.CheckpointError as exc:
+        raise ConfigError(f"Refusing to start: {exc}.") from exc
+    # In every mode: the policy decides what runs without a person.  Read it now, from where
+    # the operator said it is, and stop if it is missing or wrong.
+    from . import config  # local import to avoid a cycle
+
+    try:
+        config.load_policy()
+    except config.PolicyError as exc:
         raise ConfigError(f"Refusing to start: {exc}.") from exc
     raw_mode = os.environ.get("ESCROW_AUTO_APPROVE", "verbs").strip().lower()
     if raw_mode not in AUTO_APPROVE_MODES:

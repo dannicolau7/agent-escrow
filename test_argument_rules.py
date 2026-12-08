@@ -15,6 +15,7 @@ import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 
 import proxy.forwarder as forwarder_module
+from conftest import machine_baseline
 from proxy import config, db
 from proxy.config import PolicyError, classify_tool_call, load_policy
 from proxy.main import app
@@ -225,11 +226,14 @@ def test_shipped_and_example_regexes_are_not_slow():
         "rm " * 30_000,
         ("a" * 50 + ";") * 1_500,
     ]
+    # 28 baselines is 2 s on the machine these limits were set on; a slower runner gets
+    # proportionally more. One quadratic pattern took 3 to 30 s on that same machine.
+    limit = 28 * machine_baseline()
     start = time.monotonic()
     for text in attacks:
         for name in ("run_sql", "run_command", "query_db"):
             classify_tool_call(name, {"query": text, "cmd": text})
-    assert time.monotonic() - start < 2
+    assert time.monotonic() - start < limit
 
 
 def test_example_select_rule_is_not_slow(custom):

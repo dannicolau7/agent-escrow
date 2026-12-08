@@ -1,6 +1,6 @@
 # AgentEscrow — Roadmap & Tracking
 
-_Last updated: 2026-12-06 (mirrored header/body validation for MCP 2026-07-28; fixes from trials against real MCP servers: sessions, upstream errors, unknown outcomes, keys in logs)_
+_Last updated: 2026-12-08 (argument rules for secrets, URLs, SQL and commands; `ESCROW_POLICY_PATH`; mirrored header/body validation for MCP 2026-07-28; fixes from trials against real MCP servers)_
 
 ## Now
 
@@ -10,6 +10,18 @@ _Last updated: 2026-12-06 (mirrored header/body validation for MCP 2026-07-28; f
 - [ ] **Sync the VS Code agent:** have it pull `main` and run `make install` before building anything else. That's how it picks up `AGENTS.md`.
 - [ ] **Protect `main` on GitHub** (repo settings): require a PR with passing CI. Only the repo owner can do this.
 - [ ] **Replace the old Docker stack** still running pre-fix code on ports 4000/3000/9090: `docker compose down`, then `docker compose up -d --build` with a filled-in `.env`.
+
+## Done the week of 2026-11-30
+
+- **Argument rules tried against 1,492 tools from 48 public MCP servers, and fixed** (branch `fix/argument-rules-secrets-sql-shell`):
+  - Reading a secret file is held whatever the tool is called (`read_file(".env")`, `get_file_contents(".npmrc")`, `git_show("HEAD:.env")`), with spellings that try to dodge it (case, `../`, backslashes, URL encoding, `file://`, lists and nested objects).
+  - A URL in a path argument of a read tool is held (desktop-commander `read_file` fetches any URL), unless the tool is on `always_allow`. The cloud metadata address is HIGH.
+  - `rm -rf /` is CRITICAL through any tool with a command, script, code or input argument (`start_process`, `call_aws`, `kubectl_generic`), also when sent in pieces in any order (`command: "rm", args: ["-rf", "/"]`, or `args` first). Destructive words in a command (`kubectl delete`) are HIGH.
+  - SQL rules read the SQL, not the strings in it: `WHERE note = 'please delete'`, `replace(name, …)` and `ORDER BY "update"` are no longer held. `PRAGMA`, `ATTACH`, `REINDEX`, `SET ROLE`, several statements in one call, and everything on `create_table` are HIGH. Checked against a real SQLite: whatever it runs is still seen.
+  - `ESCROW_POLICY_PATH` names your own policy file. A missing or broken file, an unknown section or key, a list written as text (`words: delete`), or a section that appears twice refuses to start.
+- [ ] **`resources/read` does not go through argument rules.** `resources/read file:///app/.env` is passed through (audited, not held). Either apply the hold rules to its `uri` and refuse a match, or offer a setting that routes it through escrow.
+- [x] **Executors were MEDIUM by name.** `start_process("ls")` and `browser_run_code_unsafe` showed the same level as adding a comment. _(Fixed by the name rules, branch `fix/classifier-real-tool-names`: HIGH / SYSTEM.)_
+- [ ] **A SQL keyword in an unrelated argument of a SQL tool is still held** (`read_query(query: "SELECT 1", note: "drop")`), and a generic SQL read tool can read any table. Operators need a rule for their own table names (commented example in the policy file).
 
 ## Done the week of 2026-11-09
 
@@ -53,7 +65,8 @@ _Last updated: 2026-12-06 (mirrored header/body validation for MCP 2026-07-28; f
   - [ ] A `tools/call` sent without an id (a notification) is answered 200 with an empty result; a real server answers 202 with no body.
 - [x] **No key in the access log.** `/api/events?api_key=` was written by uvicorn's access log. The access log is now off in every start command, and keys are removed from URLs if it is turned on.
   - [ ] Longer term: a short-lived ticket for the event stream instead of the key in the URL.
-- [ ] **Regex cost.** Argument-rule patterns run on agent-supplied text up to 100,000 characters. A slow pattern could stall the single instance. Measure, and add a time or length guard.
+- [x] **Regex cost.** Argument-rule patterns run on agent-supplied text. Four shipped patterns were quadratic (a 100,000-character argument took 3 to 30 s: `id_rsa.` repeated, a run of tabs in `isUrl`), and a call with thousands of odd paths took seconds. Fixed: bounded and possessive repeats, and a limit on what one call may make the rules read (5,000 keys and values, 400,000 characters per condition); past it the call is held. The worst input found now takes about 0.5 s. `test_shipped_argument_rules.py` keeps a limit on each.
+- [x] **Request size.** `POST /mcp` used to read a body of any size into memory before classifying it. Now a body over `ESCROW_MAX_BODY_BYTES` (default 4 MiB) gets HTTP 413, audited as `rpc.too_large`.
 - [ ] **Independent security review** before a customer relies on it. The checks so far were targeted probing, not a penetration test.
 
 ## Done the week of 2026-11-30
@@ -90,7 +103,7 @@ So far everything is verified only by tests and a fake MCP server. Put the proxy
   - [ ] **A hard kill still leaves no outcome.** If the process is killed outright (`SIGKILL`, power loss) while a tool runs, the action stays APPROVED with no execution record. Writing a "sent upstream" audit row before the call would close this.
   - [ ] **The Python SDK does not reset its timeout on progress heartbeats**, so with that client a review longer than its read timeout is always withdrawn. Use `async` mode there, or raise the timeout.
 - [ ] **stdio servers.** Most popular MCP servers only speak stdio. Confirm an HTTP bridge (`mcp-proxy` / `supergateway`) works smoothly in front of the upstream (the client side is item 4 below).
-- [x] **Risk levels.** _(Measured on 1,492 tool names from 48 public MCP servers, checked in as `test_data/real_tool_names.json`. Plain reads held in the default mode went from 76% to 28%; tools that are not plain reads passing: 0, pinned by `test_real_tool_names.py`. Executors are HIGH / SYSTEM, deletes are DESTRUCTIVE, money tools are FINANCIAL.)_
+- [x] **Risk levels.** _(Measured on 1,492 tool names from 48 public MCP servers, checked in as `test_data/real_tool_names.json`. Plain reads held in the default mode went from 76% to 28%; tools that are not plain reads passing: 0, pinned by `test_real_tool_names.py`. Executors are HIGH / SYSTEM, deletes are DESTRUCTIVE, money tools are FINANCIAL. Argument rules were done on 2026-12-06 against the same 48 servers, see above.)_
 - [ ] **Still held or still rough after that pass:** reads with no read verb (`maps_geocode`, `git_branch`, `browser_snapshot`, `pg_info`), read-only query tools (`kusto_query`, `monitor_metrics_query`), Azure's one-word namespace routers, and reads named with a word the hold lists take for a verb (`API-retrieve-a-block`, `linear_getProjectUpdateById`, `list_sessions`; outside the survey `list_open_issues`, `get_build`). The hold lists are deny lists: an unlisted verb behind a read verb (`get_frobnicate_user`) still passes in `verbs` mode. SQL tools are MEDIUM by name and rely on the SQL argument rules. `browser_drop` (drag and drop) is still labelled CRITICAL. A helper that prints an upstream's `tools/list` with a suggested `always_allow` for a person to confirm would close most of this.
 
 ## Build order: gaps found on 2026-11-08 (work top to bottom, one PR each)
