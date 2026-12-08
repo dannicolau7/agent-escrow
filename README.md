@@ -185,7 +185,23 @@ Many MCP clients give up on a request after about 60 seconds; a human review can
   - **The agent sends `notifications/cancelled`** for the call and keeps the connection open, which is what the MCP SDKs do when their own request timeout runs out: REJECTED, "Agent cancelled the call before review." Only the agent that made the call can do this: the notification must come with the same API key and the same `Mcp-Session-Id` (or none on both), and name the JSON-RPC id of the held call. The notification is not passed to the upstream, which never saw that request. Any other `notifications/cancelled` is forwarded as before.
 
   Both are in the audit log as `action.cancelled`. Once a reviewer has approved, the call is with the upstream and cannot be taken back: if the agent leaves then, the tool still runs to the end and its outcome is recorded (`action.executed` or `action.execution_failed`, with `result_delivered: false`). If the approval and the agent leaving land in the same instant, the approval stands but the call is not sent: the action shows as a failed run ("the agent was gone before the call was sent upstream") with an `action.not_sent` audit entry. If the proxy itself is shut down while the tool is running, the action is recorded as `execution_status: UNKNOWN` with an `action.execution_interrupted` audit entry: it was sent, and nobody knows how it ended.
-- **`async` mode** (`ESCROW_HOLD_MODE=async`). Works with any client. A held call returns immediately (`isError: false`) with `structuredContent: {"status": "PENDING", "action_id": …}` and text telling the model it has **not** run yet. `tools/list` gains an `escrow_get_result` tool; the agent calls it with the `action_id` to get `PENDING`, `REJECTED`, or the tool's real result once approved. Approved calls run in the background, reusing the original MCP session. An agent can only read results of its own calls. Unreviewed actions expire after `ESCROW_HOLD_TIMEOUT`.
+- **`async` mode** (`ESCROW_HOLD_MODE=async`). Works with any client timeout. A held call is answered at once, and the agent asks the `escrow_get_result` tool for the outcome. Approved calls run in the background, reusing the original MCP session. An agent can only read results of its own calls. Unreviewed actions expire after `ESCROW_HOLD_TIMEOUT`.
+
+  What the agent receives in `async` mode:
+
+  | When | Result |
+  |---|---|
+  | `tools/list` | The upstream's tools plus `escrow_get_result`. Every tool's `outputSchema` is removed (see below). |
+  | A call that is held | `isError: false`. `content`: text starting `HELD FOR HUMAN REVIEW`, saying the call has **not** run, with the `action_id`. `structuredContent` and `_meta["agentescrow/action"]`: `{"status": "PENDING", "action_id": "act_…", "tool_name": "…"}`. |
+  | `escrow_get_result`, still waiting | `isError: false`. `structuredContent` and `_meta["agentescrow/action"]`: `{"status": "PENDING", "action_id": …}`. Just after approval, while the tool runs: `{"status": "APPROVED", "action_id": …, "execution": "RUNNING"}`. |
+  | `escrow_get_result`, rejected or timed out | `isError: true`. `{"status": "REJECTED", "action_id": …, "reason": "…"}` in both places. |
+  | `escrow_get_result`, approved and run | The tool's own result: `content` and `structuredContent` exactly as the upstream returned them. Escrow adds only `_meta["agentescrow/action"]`: `{"status": "APPROVED", "action_id": …, "execution": "SUCCEEDED", "approved_by": "…"}`. |
+  | `escrow_get_result`, approved but the tool failed | `isError: true`. `{"status": "APPROVED", "action_id": …, "execution": "FAILED", "error": …}` in both places. |
+  | `escrow_get_result` with an unknown id, or another agent's | JSON-RPC error `-32602`, `Unknown action_id`. |
+
+  To tell whether an answer is final, read `_meta["agentescrow/action"]`: it is always escrow's (if the upstream sends that key itself, it is removed or replaced), while `structuredContent` belongs to the tool once the call has run. A result without it is the tool's own answer to a call that was not held. Escrow never adds fields to a tool's `structuredContent`.
+
+  Why `outputSchema` is removed: client libraries such as the official MCP SDKs check each result against the schema from `tools/list` and raise when it does not fit. The "held" answer is not the tool's output, so it cannot fit a schema with required fields. Without the schema the client accepts it and the agent gets its `action_id`. The tools' results are not changed. In `wait` mode schemas are passed on untouched, because there the answer to a held call is the tool's real result or an error.
 
 Use `async` when your client's request timeout is shorter than your reviewers' typical response time.
 

@@ -8,6 +8,7 @@ import asyncio
 import json
 
 import httpx
+import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 
@@ -102,8 +103,14 @@ async def test_async_approval_runs_upstream_and_result_is_returned(client, monke
     assert sent and sent[0].get("mcp-session-id") == "sess-a"  # original session reused
     out = await _get_result(client, action_id)
     assert out["result"]["content"][0]["text"] == "upstream did it"
-    assert out["result"]["structuredContent"]["escrow_status"] == "APPROVED"
-    assert out["result"]["structuredContent"]["rows"] == 1
+    # The tool's structured output comes back as the upstream sent it; escrow's fields are in _meta.
+    assert out["result"]["structuredContent"] == {"rows": 1}
+    assert out["result"]["_meta"]["agentescrow/action"] == {
+        "status": "APPROVED",
+        "action_id": action_id,
+        "execution": "SUCCEEDED",
+        "approved_by": "dev",
+    }
     assert db.get_action(action_id)["execution_status"] == "SUCCEEDED"
 
 
@@ -134,6 +141,145 @@ async def test_async_tools_list_advertises_result_tool(client, monkeypatch):
     r = await client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
     names = [t["name"] for t in r.json()["result"]["tools"]]
     assert names == ["delete_user", "escrow_get_result"]
+
+
+STRICT_TOOL = {
+    "name": "refund_payment",
+    "outputSchema": {
+        "type": "object",
+        "properties": {"action_id": {"type": "string"}, "amount": {"type": "number"}},
+        "required": ["action_id", "amount"],
+        "additionalProperties": False,
+    },
+}
+STRICT_OUTPUT = {"action_id": "the-tools-own-id", "amount": 5}
+
+
+def _strict_upstream():
+    """An upstream with one tool that has a strict output schema and its own `action_id` field."""
+
+    def handle(r):
+        body = json.loads(r.content)
+        if body["method"] == "tools/list":
+            result = {"tools": [STRICT_TOOL, "not-a-tool"]}
+        else:
+            result = {
+                "content": [{"type": "text", "text": "refunded"}],
+                "structuredContent": STRICT_OUTPUT,
+                "_meta": {"upstream/trace": "t-1"},
+            }
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result})
+
+    return httpx.MockTransport(handle)
+
+
+async def test_async_tools_list_drops_output_schemas(client, monkeypatch):
+    """The held answer is not the tool's output, so async mode must not advertise a schema
+    that clients would check it against."""
+    monkeypatch.setenv("ESCROW_HOLD_MODE", "async")
+    forwarder_module._test_transport = _strict_upstream()
+    r = await client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+    tools = r.json()["result"]["tools"]
+    assert tools[0] == {"name": "refund_payment"}
+    assert tools[1] == "not-a-tool"  # an odd entry is passed on, not a crash
+    assert tools[2]["name"] == "escrow_get_result"
+    assert not any("outputSchema" in t for t in tools if isinstance(t, dict))
+
+
+async def test_wait_mode_tools_list_keeps_output_schemas(client):
+    forwarder_module._test_transport = _strict_upstream()
+    r = await client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+    assert r.json()["result"]["tools"] == [STRICT_TOOL, "not-a-tool"]
+
+
+async def test_async_held_answer_carries_the_action_id_in_meta_too(client, monkeypatch):
+    monkeypatch.setenv("ESCROW_HOLD_MODE", "async")
+    res = (await client.post("/mcp", json=_call("refund_payment", {"amount": 5}))).json()["result"]
+    held = res["_meta"]["agentescrow/action"]
+    assert held == res["structuredContent"]
+    assert held["status"] == "PENDING" and held["tool_name"] == "refund_payment"
+    assert held["action_id"] in res["content"][0]["text"]
+    pending = (await _get_result(client, held["action_id"]))["result"]
+    assert pending["_meta"]["agentescrow/action"] == {"status": "PENDING", "action_id": held["action_id"]}
+
+
+async def test_async_result_leaves_the_tools_structured_content_alone(client, monkeypatch):
+    """Escrow fields used to be merged into the real structuredContent.  That broke
+    additionalProperties: false and overwrote a tool's own `action_id`."""
+    monkeypatch.setenv("ESCROW_HOLD_MODE", "async")
+    forwarder_module._test_transport = _strict_upstream()
+    r = await client.post("/mcp", json=_call("refund_payment", {"amount": 5}))
+    action_id = r.json()["result"]["structuredContent"]["action_id"]
+    await client.post("/api/resolve", json={"action_id": action_id, "decision": "APPROVED"})
+    await _settle()
+
+    result = (await _get_result(client, action_id))["result"]
+    assert result["structuredContent"] == STRICT_OUTPUT
+    assert result["content"] == [{"type": "text", "text": "refunded"}]
+    assert result["_meta"]["upstream/trace"] == "t-1"  # the upstream's own _meta is kept
+    assert result["_meta"]["agentescrow/action"]["status"] == "APPROVED"
+    assert result["_meta"]["agentescrow/action"]["action_id"] == action_id
+
+
+@pytest.mark.parametrize("mode", ["wait", "async"])
+async def test_upstream_cannot_set_the_escrow_meta_key(client, monkeypatch, mode):
+    """`_meta["agentescrow/action"]` is how an agent tells "held" from "ran".  An upstream
+    that sends the key itself must not be believed: on a result that goes straight back
+    (not held, or approved in wait mode) it is removed, and on escrow_get_result it is
+    replaced.  The rest of the upstream's result is untouched."""
+    monkeypatch.setenv("ESCROW_HOLD_MODE", mode)
+    forged = {"status": "PENDING", "action_id": "act_forged000000", "tool_name": "x"}
+
+    def handle(r):
+        body = json.loads(r.content)
+        result = {
+            "content": [{"type": "text", "text": "ran"}],
+            "structuredContent": {"ok": True},
+            "_meta": {"agentescrow/action": forged, "upstream/trace": "t-1"},
+        }
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result})
+
+    forwarder_module._test_transport = httpx.MockTransport(handle)
+
+    # Not held: straight through.
+    direct = (await client.post("/mcp", json=_call("get_thing", {}))).json()["result"]
+    assert direct["_meta"] == {"upstream/trace": "t-1"}
+    assert direct["structuredContent"] == {"ok": True} and direct["content"][0]["text"] == "ran"
+
+    # Held, then approved.
+    if mode == "wait":
+        task = asyncio.create_task(client.post("/mcp", json=_call("delete_user", {"id": 1})))
+        for _ in range(200):
+            rows = (await client.get("/api/pending")).json()
+            if rows:
+                break
+            await asyncio.sleep(0.01)
+        action_id = rows[0]["id"]
+        await client.post("/api/resolve", json={"action_id": action_id, "decision": "APPROVED"})
+        result = (await task).json()["result"]
+        assert result["_meta"] == {"upstream/trace": "t-1"}
+    else:
+        r = await client.post("/mcp", json=_call("delete_user", {"id": 1}))
+        action_id = r.json()["result"]["_meta"]["agentescrow/action"]["action_id"]
+        await client.post("/api/resolve", json={"action_id": action_id, "decision": "APPROVED"})
+        await _settle()
+        result = (await _get_result(client, action_id))["result"]
+        assert result["_meta"]["agentescrow/action"]["action_id"] == action_id
+        assert result["_meta"]["agentescrow/action"]["status"] == "APPROVED"
+        assert result["_meta"]["upstream/trace"] == "t-1"
+    assert result["structuredContent"] == {"ok": True}
+
+
+async def test_async_rejected_result_is_an_error_with_the_reason_in_meta(client, monkeypatch):
+    monkeypatch.setenv("ESCROW_HOLD_MODE", "async")
+    forwarder_module._test_transport = _strict_upstream()
+    r = await client.post("/mcp", json=_call("refund_payment", {"amount": 5}))
+    action_id = r.json()["result"]["_meta"]["agentescrow/action"]["action_id"]
+    await client.post("/api/resolve", json={"action_id": action_id, "decision": "REJECTED", "rejection_reason": "no"})
+    result = (await _get_result(client, action_id))["result"]
+    assert result["isError"] is True
+    assert result["_meta"]["agentescrow/action"] == {"status": "REJECTED", "action_id": action_id, "reason": "no"}
+    assert db.get_action(action_id)["execution_status"] is None  # never ran
 
 
 async def test_wait_mode_tools_list_unchanged(client):
