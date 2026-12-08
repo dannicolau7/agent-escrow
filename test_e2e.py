@@ -7,6 +7,7 @@ real HTTP/SSE between processes, restarts.  Run with `make e2e`.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import socket
 import subprocess
@@ -315,6 +316,195 @@ def test_sse_client_disconnect_withdraws_action(stack):
     row = next(x for x in stack.api("GET", "/api/history?limit=5", "k-viewer").json() if x["id"] == action["id"])
     assert row["status"] == "REJECTED" and "disconnected" in row["rejection_reason"]
     assert stack.api("GET", "/api/pending", "k-viewer").json() == []
+
+
+def _history_row(stack: Stack, action_id: str, until=lambda row: True) -> dict:
+    """The resolved action, waiting until it is there and `until` holds."""
+    row: dict = {}
+    for _ in range(200):
+        rows = stack.api("GET", "/api/history?limit=10", "k-viewer").json()
+        row = next((x for x in rows if x["id"] == action_id), {})
+        if row and until(row):
+            return row
+        time.sleep(0.05)
+    raise AssertionError(f"action {action_id} never reached the expected state: {row}")
+
+
+def _audit_events(stack: Stack, action_id: str) -> list[str]:
+    rows = stack.api("GET", f"/api/audit?action_id={action_id}", "k-viewer").json()
+    return sorted(r["event_type"] for r in rows)
+
+
+def _upstream_methods(stack: Stack) -> list[str]:
+    return httpx.get(f"{stack.upstream_url}/_methods").json()
+
+
+def test_plain_json_client_disconnect_withdraws_action(stack):
+    """Same as the SSE test above for a client that only accepts JSON.  It used to stay
+    PENDING, and a reviewer who approved it ran a call the agent had given up on."""
+    with pytest.raises(httpx.ReadTimeout):
+        stack.rpc(
+            "tools/call",
+            {"name": "delete_user", "arguments": {"id": 4}},
+            headers={"accept": "application/json"},
+            timeout=1.0,
+        )
+    action_id = stack.api("GET", "/api/audit?event_type=action.created", "k-viewer").json()[0]["action_id"]
+    row = _history_row(stack, action_id)
+    assert row["status"] == "REJECTED" and "disconnected" in row["rejection_reason"]
+    assert stack.api("GET", "/api/pending", "k-viewer").json() == []
+    assert _audit_events(stack, action_id) == ["action.cancelled", "action.created"]
+
+    late = stack.api("POST", "/api/resolve", "k-approver", json={"action_id": action_id, "decision": "APPROVED"})
+    assert late.status_code == 404
+    assert "tools/call" not in _upstream_methods(stack)
+    assert stack.api("GET", "/api/audit/verify", "k-admin").json()["ok"] is True
+
+
+def test_agent_cancel_notification_withdraws_action(stack):
+    """An agent that sends notifications/cancelled for its held call, and keeps the
+    connection open, withdraws the call.  The upstream is not told: it never saw it."""
+    t, box = _call_in_background(stack, "delete_user", {"id": 6}, rid=41)
+    action = stack.wait_pending()[0]
+
+    # Another agent's key is not an agent key here, so use a reviewer: it must be refused.
+    wrong = httpx.post(
+        f"{stack.url}/mcp",
+        json={"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 41}},
+        headers={"authorization": "Bearer k-approver"},
+        timeout=10,
+    )
+    assert wrong.status_code == 403
+    assert [a["id"] for a in stack.api("GET", "/api/pending", "k-viewer").json()] == [action["id"]]
+
+    note = httpx.post(
+        f"{stack.url}/mcp",
+        json={"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 41}},
+        headers={"authorization": "Bearer k-agent"},
+        timeout=10,
+    )
+    assert note.status_code == 202
+    t.join(10)
+    assert "withdrawn" in box["resp"].json()["error"]["message"].lower()
+
+    row = _history_row(stack, action["id"])
+    assert row["status"] == "REJECTED" and "cancelled" in row["rejection_reason"]
+    late = stack.api("POST", "/api/resolve", "k-approver", json={"action_id": action["id"], "decision": "APPROVED"})
+    assert late.status_code == 404
+    assert _upstream_methods(stack) == []
+
+
+async def test_official_mcp_client_timeout_withdraws_action(stack):
+    """The official SDK does not close the connection when its own timeout runs out.  It
+    sends notifications/cancelled and carries on, so that is what must withdraw the call."""
+    import httpx2
+    from mcp import ClientSession, MCPError
+    from mcp.client.streamable_http import streamable_http_client
+
+    async with httpx2.AsyncClient(headers={"Authorization": "Bearer k-agent"}) as http:
+        async with streamable_http_client(f"{stack.url}/mcp", http_client=http) as streams:
+            async with ClientSession(streams[0], streams[1]) as session:
+                await session.initialize()
+                with pytest.raises(MCPError, match="timed out"):
+                    await session.call_tool("delete_user", {"id": 8}, read_timeout_seconds=1)
+
+                rows = []
+                for _ in range(100):
+                    rows = stack.api("GET", "/api/history?limit=5", "k-viewer").json()
+                    if rows:
+                        break
+                    await asyncio.sleep(0.05)
+                assert rows and rows[0]["status"] == "REJECTED" and "cancelled" in rows[0]["rejection_reason"]
+                assert stack.api("GET", "/api/pending", "k-viewer").json() == []
+                late = stack.api(
+                    "POST", "/api/resolve", "k-approver", json={"action_id": rows[0]["id"], "decision": "APPROVED"}
+                )
+                assert late.status_code == 404
+                # The session still works afterwards.
+                safe = await session.call_tool("get_user", {"id": 1})
+                assert "fake upstream ran get_user" in safe.content[0].text
+
+    methods = _upstream_methods(stack)
+    assert "notifications/cancelled" not in methods
+    assert methods.count("tools/call") == 1  # only get_user
+
+
+def test_disconnect_while_the_tool_runs_still_records_the_outcome(tmp_path):
+    """Approved, sent upstream, then the agent hangs up.  The tool runs to the end and the
+    record says how it went; it used to stay APPROVED with nothing after it."""
+    s = Stack(tmp_path)
+    s.upstream = subprocess.Popen(
+        [sys.executable, "scripts/fake_upstream.py"],
+        cwd=ROOT,
+        env=s._env(FAKE_UPSTREAM_DELAY="2"),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    _wait_http(f"{s.upstream_url}/_last", s.upstream)
+    s.start_proxy()
+    try:
+        box: dict = {}
+
+        def agent():
+            try:
+                s.rpc("tools/call", {"name": "delete_user", "arguments": {"id": 2}}, timeout=1.5)
+            except httpx.HTTPError as exc:
+                box["error"] = exc
+
+        t = threading.Thread(target=agent, daemon=True)
+        t.start()
+        action = s.wait_pending()[0]
+        ok = s.api("POST", "/api/resolve", "k-approver", json={"action_id": action["id"], "decision": "APPROVED"})
+        assert ok.status_code == 200
+        t.join(10)
+        assert isinstance(box.get("error"), httpx.ReadTimeout)  # the agent left while the tool was running
+
+        row = _history_row(s, action["id"], until=lambda r: r["execution_status"])
+        assert row["status"] == "APPROVED" and row["execution_status"] == "SUCCEEDED" and row["executed_at"]
+        assert _audit_events(s, action["id"]) == ["action.approved", "action.created", "action.executed"]
+        executed = s.api("GET", "/api/audit?event_type=action.executed", "k-viewer").json()[0]
+        assert executed["detail"]["result_delivered"] is False
+        assert _upstream_methods(s).count("tools/call") == 1
+    finally:
+        s.stop()
+
+
+def test_shutdown_while_the_tool_runs_records_unknown_outcome(tmp_path):
+    """The proxy is stopped while an approved call is with the upstream.  Nobody can know
+    how it ended, and the record has to say that instead of saying nothing."""
+    s = Stack(tmp_path)
+    s.upstream = subprocess.Popen(
+        [sys.executable, "scripts/fake_upstream.py"],
+        cwd=ROOT,
+        env=s._env(FAKE_UPSTREAM_DELAY="8"),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    _wait_http(f"{s.upstream_url}/_last", s.upstream)
+    s.start_proxy()
+    try:
+        t, _box = _call_in_background(s, "delete_user", {"id": 2})
+        action = s.wait_pending()[0]
+        s.api("POST", "/api/resolve", "k-approver", json={"action_id": action["id"], "decision": "APPROVED"})
+        for _ in range(100):
+            if "tools/call" in _upstream_methods(s):
+                break
+            time.sleep(0.05)
+        assert "tools/call" in _upstream_methods(s)
+        s.stop_proxy()
+        t.join(15)
+
+        s.start_proxy()
+        row = _history_row(s, action["id"])
+        assert row["status"] == "APPROVED" and row["execution_status"] == "UNKNOWN" and row["executed_at"]
+        assert _audit_events(s, action["id"]) == [
+            "action.approved",
+            "action.created",
+            "action.execution_interrupted",
+        ]
+        assert s.api("GET", "/api/audit/verify", "k-admin").json()["ok"] is True
+    finally:
+        s.stop()
 
 
 def test_async_mode_end_to_end(tmp_path):

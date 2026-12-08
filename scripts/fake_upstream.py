@@ -5,6 +5,7 @@ It answers initialize / tools/list / tools/call over SSE, issues a session id,
 and echoes what it received so you can see exactly what the proxy forwarded.
 Set FAKE_UPSTREAM_FAIL=1 to make every tools/call return isError.
 DELETE /mcp ends a session; later requests with that session id get 404.
+Set FAKE_UPSTREAM_DELAY=2 to make every tools/call take that many seconds.
 """
 
 from __future__ import annotations
@@ -32,6 +33,8 @@ _last: dict = {}
 # Sessions a client ended with DELETE, and tool calls that ran to the end: GET /_state
 _ended: set[str] = set()
 _completed: list[str] = []
+# Every method received, in order, for tests: GET /_methods
+_methods: list = []
 
 
 def _sse(message: dict, session_id: str) -> Response:
@@ -42,6 +45,11 @@ def _sse(message: dict, session_id: str) -> Response:
 @app.get("/_last")
 async def last():
     return _last
+
+
+@app.get("/_methods")
+async def methods():
+    return _methods
 
 
 @app.get("/_state")
@@ -76,6 +84,7 @@ async def mcp(request: Request):
         gone = {"jsonrpc": "2.0", "error": {"code": -32001, "message": "Session not found"}, "id": None}
         return Response(json.dumps(gone), status_code=404, media_type="application/json")
     session_id = request.headers.get("mcp-session-id") or f"sess-{uuid.uuid4().hex[:8]}"
+    _methods.append(payload.get("method"))
     _last.clear()
     _last.update(
         payload=payload,
@@ -102,6 +111,7 @@ async def mcp(request: Request):
         name = payload.get("params", {}).get("name")
         args = payload.get("params", {}).get("arguments", {})
         failed = os.environ.get("FAKE_UPSTREAM_FAIL") == "1"
+        await asyncio.sleep(float(os.environ.get("FAKE_UPSTREAM_DELAY", "0")))
         # A slow tool, for timeout tests: {"sleep_seconds": 2}
         delay = args.get("sleep_seconds") if isinstance(args, dict) else None
         if isinstance(delay, int | float) and not isinstance(delay, bool):

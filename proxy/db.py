@@ -213,8 +213,9 @@ def update_action_status(
 def record_execution(action_id: str, status: str, result: Any) -> None:
     """Store what happened when an approved action was sent upstream.
 
-    status is SUCCEEDED, FAILED or UNKNOWN (sent, but no answer in time, so
-    it may have run).  The upstream response is stored as JSON,
+    status is SUCCEEDED, FAILED or UNKNOWN: sent, and then either no answer came in
+    time or the proxy was interrupted before the upstream answered, so it may have
+    run.  The upstream response is stored as JSON,
     truncated to keep the table small.
     """
     text = json.dumps(result, default=str)
@@ -227,6 +228,20 @@ def record_execution(action_id: str, status: str, result: Any) -> None:
             (status, text, _utcnow(), action_id),
         )
         conn.commit()
+
+
+def find_pending_wait_actions(submitted_by: str | None, session_id: str | None, rpc_id: str) -> list[dict[str, Any]]:
+    """PENDING wait-mode actions this agent submitted with this JSON-RPC id in this session.
+
+    `IS` also matches NULL with NULL: a call made without a session id is only found by
+    a request without one.
+    """
+    rows = _query(
+        "SELECT id, tool_name FROM pending_actions WHERE status = 'PENDING' AND hold_mode = 'wait' "
+        "AND rpc_id = ? AND submitted_by IS ? AND session_id IS ?",
+        (rpc_id, submitted_by, session_id),
+    )
+    return [dict(r) for r in rows]
 
 
 def get_action(action_id: str) -> dict[str, Any] | None:

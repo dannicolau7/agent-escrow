@@ -14,9 +14,44 @@ from .notifications import notify_action_added, notify_action_resolved, schedule
 
 EXECUTION_WAITERS: dict[str, dict[str, Any]] = {}
 
+# execution_status of a call that was sent upstream and then interrupted.
+EXECUTION_UNKNOWN = "UNKNOWN"
+# UNKNOWN has two causes: the upstream did not answer in time (the stored result is
+# its error), or the proxy was stopped while the call was out (this record, with no
+# upstream answer at all).  get_result tells the agent which one happened.
+_INTERRUPTED_TEXT = "Interrupted after the call was sent upstream. It is not known whether the tool ran."
+
+DISCONNECTED_REASON = "Agent disconnected before review."
+CANCELLED_REASON = "Agent cancelled the call before review."
+NOT_SENT_REASON = "Approved, but the agent was gone before the call was sent upstream. The action did not run."
+
 
 def _rpc_error(rpc_id: Any, message: str, code: int = -32000) -> dict:
     return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": code, "message": message}}
+
+
+# Calls that are with the upstream right now.  A call stays here until its outcome is
+# stored, even if the request that started it has gone away.
+_RUNNING: set[asyncio.Task] = set()
+
+
+def _finished(task: asyncio.Task) -> None:
+    _RUNNING.discard(task)
+    if not task.cancelled() and task.exception() is not None:
+        log.error("action.execution_crashed", exc_info=task.exception())
+
+
+async def interrupt_running() -> None:
+    """Shutdown: stop waiting for calls that are still with the upstream.
+
+    Each one records that it was interrupted and that its outcome is not known.  The
+    server calls this itself because uvicorn ends the process without unwinding tasks
+    that are not tied to a request.
+    """
+    running = list(_RUNNING)
+    for task in running:
+        task.cancel()
+    await asyncio.gather(*running, return_exceptions=True)
 
 
 async def _execute(
@@ -31,11 +66,60 @@ async def _execute(
     """Send the call upstream and record what actually happened.
 
     The result is SUCCEEDED, FAILED or UNKNOWN.  UNKNOWN means the call was
-    sent and the upstream did not answer in time: it may have run.
+    sent and the upstream did not answer in time, or the proxy shut down while
+    it was out: either way it may have run.
+
+    Once a call has been sent it cannot be taken back, so the sending does not stop when
+    the caller does.  If the agent disconnects while the tool runs, the call carries on
+    in the background and its real outcome is still stored and audited.
 
     `outcome`, when given, is filled with the HTTP status to answer with.
     """
-    result = await forward_full(payload, forward_headers)
+    delivery = {"agent_gone": False}
+    task = asyncio.ensure_future(
+        _send_and_record(action_id, payload, forward_headers, tool_name, actor, ip_address, delivery, outcome)
+    )
+    _RUNNING.add(task)
+    task.add_done_callback(_finished)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        if not task.done():
+            delivery["agent_gone"] = True
+            log.info("action.agent_gone_while_running", extra={"action_id": action_id, "tool_name": tool_name})
+        raise
+
+
+async def _send_and_record(
+    action_id: str | None,
+    payload: dict,
+    forward_headers: dict | None,
+    tool_name: str,
+    actor: str | None,
+    ip_address: str | None,
+    delivery: dict,
+    outcome: dict | None = None,
+) -> dict:
+    try:
+        result = await forward_full(payload, forward_headers)
+    except asyncio.CancelledError:
+        # Only a shutdown stops a call that is already with the upstream.  We cannot know
+        # whether the tool ran, so say exactly that instead of leaving the record empty.
+        if action_id:
+            db.record_execution(
+                action_id,
+                EXECUTION_UNKNOWN,
+                {"error": _INTERRUPTED_TEXT, "interrupted": True},
+            )
+        db.insert_audit_log(
+            "action.execution_interrupted",
+            action_id=action_id,
+            actor=actor,
+            ip_address=ip_address,
+            detail={"tool_name": tool_name, "outcome": "unknown"},
+        )
+        log.warning("action.execution_interrupted", extra={"action_id": action_id, "tool_name": tool_name})
+        raise
     body = result.body if result.body is not None else {"jsonrpc": "2.0", "id": payload.get("id"), "result": {}}
     # A tool can also report failure inside a successful JSON-RPC result.
     tool_failed = isinstance(body.get("result"), dict) and body["result"].get("isError") is True
@@ -43,7 +127,7 @@ async def _execute(
     if succeeded:
         status, event = "SUCCEEDED", "action.executed"
     elif result.outcome_unknown:
-        status, event = "UNKNOWN", "action.execution_unknown"
+        status, event = EXECUTION_UNKNOWN, "action.execution_unknown"
         if action_id and isinstance(body.get("error"), dict):
             # Lets a client tell this apart from a failure without reading the message.
             body["error"]["data"] = {"escrow_execution": "UNKNOWN", "action_id": action_id}
@@ -52,6 +136,12 @@ async def _execute(
     if outcome is not None:
         outcome["http_status"] = result.status_code
 
+    detail: dict[str, Any] = {"tool_name": tool_name}
+    if not succeeded:
+        detail["error"] = body.get("error")
+    if delivery["agent_gone"]:
+        # The tool ran, but the agent that asked was no longer there to get the result.
+        detail["result_delivered"] = False
     if action_id:
         db.record_execution(action_id, status, body)
     db.insert_audit_log(
@@ -59,7 +149,7 @@ async def _execute(
         action_id=action_id,
         actor=actor,
         ip_address=ip_address,
-        detail={"tool_name": tool_name, "error": body.get("error")} if not succeeded else {"tool_name": tool_name},
+        detail=detail,
     )
     log.info(event, extra={"action_id": action_id, "tool_name": tool_name})
     return body
@@ -221,10 +311,29 @@ async def process_mcp_call(
             # A reviewer resolved it at the last moment; fall through and honour that.
     except asyncio.CancelledError:
         # Agent disconnected / server shutting down: don't leave it approvable.
-        if db.update_action_status(action_id, "REJECTED", "Agent disconnected before review.", resolved_by="system"):
-            db.insert_audit_log("action.cancelled", action_id=action_id, detail={"tool_name": tool_name})
+        if db.update_action_status(action_id, "REJECTED", DISCONNECTED_REASON, resolved_by="system"):
+            db.insert_audit_log(
+                "action.cancelled",
+                action_id=action_id,
+                actor=submitted_by,
+                ip_address=ip_address,
+                detail={"tool_name": tool_name, "why": "agent_disconnected"},
+            )
             broadcast("action_resolved", {"action_id": action_id, "status": "REJECTED"})
             log.info("action.cancelled", extra={"action_id": action_id, "tool_name": tool_name})
+        elif (db.get_action(action_id) or {}).get("status") == "APPROVED":
+            # A reviewer approved in the same instant the agent left.  The approval stands
+            # in the database, but the call is not sent with nobody waiting for it.  Say so,
+            # or the record could not be told from a call that ran and left no trace.
+            db.record_execution(action_id, "FAILED", {"error": NOT_SENT_REASON})
+            db.insert_audit_log(
+                "action.not_sent",
+                action_id=action_id,
+                actor=submitted_by,
+                ip_address=ip_address,
+                detail={"tool_name": tool_name, "why": "agent_gone_at_approval", "sent_upstream": False},
+            )
+            log.warning("action.not_sent", extra={"action_id": action_id, "tool_name": tool_name})
         raise
     finally:
         EXECUTION_WAITERS.pop(action_id, None)
@@ -237,6 +346,9 @@ async def process_mcp_call(
         )
 
     why = row.get("rejection_reason") or "No reason provided."
+    if row.get("status") == "REJECTED" and why == CANCELLED_REASON:
+        # Withdrawn by the agent's own notifications/cancelled, not by a reviewer.
+        return _not_run(rpc_id, action_id, f"Action withdrawn: {why}", f"WITHDRAWN: {why} The action did not run.", why)
     return _not_run(
         rpc_id,
         action_id,
@@ -301,6 +413,15 @@ async def execute_approved_async(action_id: str, actor: str | None, ip_address: 
     await _execute(action_id, payload, headers, row["tool_name"], actor, ip_address)
 
 
+def _was_interrupted(row: dict) -> bool:
+    """True when an UNKNOWN outcome came from the proxy stopping, not an upstream timeout."""
+    try:
+        stored = json.loads(row.get("execution_result") or "{}")
+    except json.JSONDecodeError:
+        return False
+    return isinstance(stored, dict) and (stored.get("interrupted") is True or stored.get("error") == _INTERRUPTED_TEXT)
+
+
 def get_result(rpc_id: Any, action_id: Any, caller: str | None, caller_role: str) -> dict:
     """Answer the escrow_get_result virtual tool."""
 
@@ -331,6 +452,13 @@ def get_result(rpc_id: Any, action_id: Any, caller: str | None, caller_role: str
             is_error=True,
         )
     # APPROVED
+    if row.get("execution_status") == EXECUTION_UNKNOWN and _was_interrupted(row):
+        return reply(
+            {"status": "APPROVED", "action_id": action_id, "execution": "UNKNOWN"},
+            "Approved and sent, but the proxy was interrupted before the tool answered. "
+            "It is not known whether the action ran. Check before trying again.",
+            is_error=True,
+        )
     if not row.get("execution_status"):
         return reply(
             {"status": "APPROVED", "action_id": action_id, "execution": "RUNNING"},
@@ -347,7 +475,7 @@ def get_result(rpc_id: Any, action_id: Any, caller: str | None, caller_role: str
         result["structuredContent"] = meta
         return {"jsonrpc": "2.0", "id": rpc_id, "result": result}
     err = upstream.get("error") or (upstream.get("result") or {}).get("content")
-    if row["execution_status"] == "UNKNOWN":
+    if row["execution_status"] == EXECUTION_UNKNOWN:
         return reply(
             {"status": "APPROVED", "action_id": action_id, "execution": "UNKNOWN", "error": err},
             "Approved and sent, but the upstream did not answer in time. Outcome unknown: the tool may have run. "
@@ -369,3 +497,41 @@ def resolve_waiter(action_id: str, decision: str, rejection_reason: str | None =
     entry["rejection_reason"] = rejection_reason
     entry["event"].set()
     return True
+
+
+def withdraw_cancelled(
+    submitted_by: str | None, session_id: str | None, request_id: Any, ip_address: str | None
+) -> bool:
+    """Handle notifications/cancelled for a call that is on hold in wait mode.
+
+    The agent has stopped waiting, so the call must not stay approvable.  Only the agent's
+    own calls match: same API key, same MCP session (or none on both sides), same JSON-RPC
+    id.  The database decides: a call a reviewer has just approved is not withdrawn.
+
+    Returns True when the notification was dealt with here and must not go upstream,
+    because the upstream never saw a request with that id.
+    """
+    if isinstance(request_id, bool) or not isinstance(request_id, str | int):
+        return False
+    held = db.find_pending_wait_actions(submitted_by, session_id, str(request_id))
+    if not held:
+        return False
+    sent_upstream = False
+    for row in held:
+        action_id = row["id"]
+        if db.update_action_status(action_id, "REJECTED", CANCELLED_REASON, resolved_by="system"):
+            db.insert_audit_log(
+                "action.cancelled",
+                action_id=action_id,
+                actor=submitted_by,
+                ip_address=ip_address,
+                detail={"tool_name": row["tool_name"], "why": "agent_cancelled"},
+            )
+            broadcast("action_resolved", {"action_id": action_id, "status": "REJECTED"})
+            log.info("action.cancelled", extra={"action_id": action_id, "tool_name": row["tool_name"]})
+        elif (db.get_action(action_id) or {}).get("status") == "APPROVED":
+            # A reviewer approved it first: the call is running, so the upstream should hear the cancel.
+            sent_upstream = True
+        # Wake the waiting request; it reads the final status from the database.
+        resolve_waiter(action_id, "REJECTED", CANCELLED_REASON)
+    return not sent_upstream
