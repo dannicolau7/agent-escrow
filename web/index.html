@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Agent Escrow: Reviewer</title>
+  <title>Grafton Approvals — Reviewer</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <style>
     @keyframes fadeIn { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: translateY(0); } }
@@ -104,7 +104,7 @@
     function askForKey(msg) {
       if (askedForKey) return;
       askedForKey = true;
-      const k = prompt((msg ? msg + '\n\n' : '') + 'Enter your AgentEscrow API key (leave blank if auth is disabled):', apiKey());
+      const k = prompt((msg ? msg + '\n\n' : '') + 'Enter your Grafton Approvals API key (leave blank if auth is disabled):', apiKey());
       if (k !== null) { localStorage.setItem(KEY_STORAGE, k.trim()); askedForKey = false; }
     }
     async function api(path, opts = {}) {
