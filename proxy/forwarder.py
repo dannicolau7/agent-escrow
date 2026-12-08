@@ -7,6 +7,11 @@
 - Never forwards the caller's own credentials (their escrow key).  Upstream
   auth comes from MCP_UPSTREAM_TOKEN instead.
 - Without MCP_UPSTREAM_URL it returns a mock result, but only in dev mode.
+- An upstream HTTP error keeps the upstream's JSON-RPC error (code and message
+  only).  Any other error body is dropped: upstream text is untrusted.
+- A timeout after the request was sent is an unknown outcome, not a failure:
+  the tool may have run.
+- `end_session` forwards a client's DELETE so the upstream can free the session.
 """
 
 from __future__ import annotations
@@ -18,7 +23,7 @@ from typing import Any
 
 import httpx
 
-from . import settings
+from . import safe_json, settings
 
 # Injected by tests to avoid real network I/O.
 _test_transport: Any = None
@@ -29,11 +34,23 @@ _PASSTHROUGH_REQUEST_HEADERS = ("mcp-session-id", "mcp-protocol-version", "last-
 _PASSTHROUGH_RESPONSE_HEADERS = ("mcp-session-id",)
 
 
+# Limits on what is kept from an upstream error body.
+_MAX_ERROR_BODY_BYTES = 65536
+_MAX_ERROR_MESSAGE_CHARS = 500
+
+# HTTP status the MCP spec gives a meaning the client must see: 404 on a request
+# that carried a session id means "this session is gone, initialize again".
+SESSION_GONE_STATUS = 404
+
+
 @dataclass
 class ForwardResult:
     body: dict | None  # None for 202/notification acks
-    status_code: int = 200
+    status_code: int = 200  # the status to answer the client with
     headers: dict[str, str] = field(default_factory=dict)
+    # True when the request was sent but no answer came back in time, so
+    # nobody knows whether the upstream acted on it.
+    outcome_unknown: bool = False
 
     @property
     def ok(self) -> bool:
@@ -42,6 +59,58 @@ class ForwardResult:
 
 def _error(rpc_id: Any, code: int, message: str) -> ForwardResult:
     return ForwardResult({"jsonrpc": "2.0", "id": rpc_id, "error": {"code": code, "message": message}})
+
+
+def _upstream_timeout() -> float:
+    try:
+        return float(os.environ.get("MCP_UPSTREAM_TIMEOUT", "30"))
+    except ValueError:
+        return 30.0
+
+
+def _clean_text(text: str) -> str:
+    """Upstream text is untrusted: keep printable characters only, and not too many."""
+    cleaned = "".join(ch if ch.isprintable() else " " for ch in text)
+    if len(cleaned) > _MAX_ERROR_MESSAGE_CHARS:
+        cleaned = cleaned[:_MAX_ERROR_MESSAGE_CHARS] + "…"
+    return cleaned
+
+
+def _upstream_rpc_error(resp: httpx.Response, rpc_id: Any) -> dict | None:
+    """The JSON-RPC error in an upstream HTTP error response, or None.
+
+    Only the error's code and message are kept, and the id is ours.  A body
+    that is not a JSON-RPC error (an HTML error page, a stack trace, a
+    "result") is never passed on.
+    """
+    if not resp.content or len(resp.content) > _MAX_ERROR_BODY_BYTES:
+        return None
+    try:
+        if "text/event-stream" in resp.headers.get("content-type", ""):
+            body = _parse_sse(resp.text, rpc_id)
+        else:
+            body = resp.json()
+    except ValueError:
+        return None
+    if not isinstance(body, dict) or "result" in body:
+        return None
+    error = body.get("error")
+    if not isinstance(error, dict):
+        return None
+    code, message = error.get("code"), error.get("message")
+    if not isinstance(code, int) or isinstance(code, bool) or not isinstance(message, str) or not message.strip():
+        return None
+    return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": code, "message": _clean_text(message)}}
+
+
+def _http_error(resp: httpx.Response, rpc_id: Any, had_session: bool) -> ForwardResult:
+    """Turn an upstream HTTP error into the answer for the client."""
+    body = _upstream_rpc_error(resp, rpc_id)
+    if body is None:
+        body = _error(rpc_id, -32002, f"Upstream HTTP error: {resp.status_code}").body
+    # Every other upstream error status stays a JSON-RPC error in an HTTP 200 answer.
+    gone = resp.status_code == SESSION_GONE_STATUS and had_session
+    return ForwardResult(body, status_code=SESSION_GONE_STATUS if gone else 200)
 
 
 def _parse_sse(text: str, rpc_id: Any) -> dict | None:
@@ -60,7 +129,7 @@ def _parse_sse(text: str, rpc_id: Any) -> dict | None:
                 msg = json.loads("\n".join(data_lines))
                 if isinstance(msg, dict):
                     messages.append(msg)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, RecursionError):  # RecursionError: nested absurdly deep
                 pass
             data_lines = []
     responses = [m for m in messages if "result" in m or "error" in m]
@@ -106,14 +175,23 @@ async def forward_full(payload: dict, headers: dict | None = None) -> ForwardRes
     if _test_transport is not None:
         client_kwargs["transport"] = _test_transport
 
+    timeout = _upstream_timeout()
+
+    # Encode the request here, outside the block below, so that a request we cannot encode is
+    # never reported as a bad reply from the upstream. /mcp refuses such bodies at the door;
+    # this is for a request stored before that check existed.
     try:
-        timeout = float(os.environ.get("MCP_UPSTREAM_TIMEOUT", "30"))
+        content = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
     except ValueError:
-        timeout = 30.0
+        return _error(
+            rpc_id, -32600, "The request holds text or a number that cannot be sent on. Nothing was forwarded."
+        )
 
     try:
         async with httpx.AsyncClient(**client_kwargs) as client:
-            resp = await client.post(upstream_url, json=payload, headers=out_headers, timeout=timeout)
+            resp = await client.post(upstream_url, content=content, headers=out_headers, timeout=timeout)
+            if resp.status_code >= 400:
+                return _http_error(resp, rpc_id, had_session="mcp-session-id" in out_headers)
             resp.raise_for_status()
             back = {k: resp.headers[k] for k in _PASSTHROUGH_RESPONSE_HEADERS if k in resp.headers}
 
@@ -125,17 +203,81 @@ async def forward_full(payload: dict, headers: dict | None = None) -> ForwardRes
                 body = _parse_sse(resp.text, rpc_id)
             else:
                 body = resp.json()
-            if not isinstance(body, dict):
+            # A reply we could not pass on or store (half a surrogate pair, NaN, nesting deep
+            # enough to exhaust the stack) is invalid too.
+            if not isinstance(body, dict) or safe_json.too_deep(body) or not safe_json.encodable(body):
                 return _error(rpc_id, -32004, "Upstream MCP server returned an invalid response.")
             return ForwardResult(body, headers=back)
+    except (httpx.ConnectTimeout, httpx.PoolTimeout):
+        # Nothing was sent, so nothing ran.
+        return _error(rpc_id, -32001, "Upstream MCP server timed out before the request was sent.")
     except httpx.TimeoutException:
-        return _error(rpc_id, -32001, "Upstream MCP server timed out.")
+        # The request went out and no answer came back in time.  The upstream
+        # may still have acted on it, so this is not reported as a failure.
+        result = _error(
+            rpc_id,
+            -32001,
+            f"Upstream MCP server timed out: the request was sent but no answer came within {timeout:g} seconds. "
+            "Outcome unknown: the call may have run. Do not retry blindly; check first.",
+        )
+        result.outcome_unknown = True
+        return result
     except httpx.HTTPStatusError as exc:
         return _error(rpc_id, -32002, f"Upstream HTTP error: {exc.response.status_code}")
     except httpx.RequestError as exc:
         return _error(rpc_id, -32003, f"Could not reach upstream MCP server: {exc}")
-    except ValueError:
+    except (ValueError, RecursionError):
         return _error(rpc_id, -32004, "Upstream MCP server returned an invalid response.")
+
+
+@dataclass
+class EndSessionResult:
+    status_code: int  # the status to answer the client with
+    upstream_status: int | None  # what the upstream said, None if it never answered
+    detail: str
+
+
+async def end_session(headers: dict | None) -> EndSessionResult:
+    """Forward a client's DELETE (end of session) to the upstream.
+
+    Only the session headers and MCP_UPSTREAM_TOKEN are sent, never the
+    caller's own credentials.  Nothing from the upstream's answer is passed
+    on except its status: 2xx, 404 (no such session) and 405 (the upstream
+    does not let clients end sessions) keep their meaning; anything else is
+    a 502.
+    """
+    upstream_url = os.environ.get("MCP_UPSTREAM_URL")
+    if not upstream_url:
+        if settings.is_dev():
+            return EndSessionResult(200, None, "No upstream configured (dev mode); nothing to end.")
+        return EndSessionResult(502, None, "No upstream MCP server configured (MCP_UPSTREAM_URL).")
+
+    lower = {k.lower(): v for k, v in (headers or {}).items()}
+    out_headers = {k: lower[k] for k in ("mcp-session-id", "mcp-protocol-version") if k in lower}
+    token = os.environ.get("MCP_UPSTREAM_TOKEN")
+    if token:
+        out_headers["authorization"] = f"Bearer {token}"
+
+    client_kwargs: dict = {}
+    if _test_transport is not None:
+        client_kwargs["transport"] = _test_transport
+
+    try:
+        async with httpx.AsyncClient(**client_kwargs) as client:
+            resp = await client.delete(upstream_url, headers=out_headers, timeout=_upstream_timeout())
+    except httpx.TimeoutException:
+        return EndSessionResult(504, None, "Upstream MCP server timed out; the session may or may not have ended.")
+    except httpx.RequestError:
+        return EndSessionResult(502, None, "Could not reach upstream MCP server.")
+
+    status = resp.status_code
+    if 200 <= status < 300:
+        return EndSessionResult(status if status in (200, 202, 204) else 200, status, "Session ended.")
+    if status == 404:
+        return EndSessionResult(404, status, "Session not found upstream.")
+    if status == 405:
+        return EndSessionResult(405, status, "The upstream MCP server does not let clients end sessions.")
+    return EndSessionResult(502, status, f"Upstream HTTP error: {status}")
 
 
 async def forward(payload: dict, headers: dict | None = None) -> dict:

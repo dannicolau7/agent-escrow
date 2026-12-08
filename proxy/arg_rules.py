@@ -100,10 +100,13 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import unquote
 
+from .safe_json import MAX_DEPTH
+
 MAX_VALUE_CHARS = 100_000  # longer strings are "uncheckable"
 # Limits that keep one call cheap to read whatever an agent sends.  Past any of them a
 # "*" or "~regex" condition cannot check the call, and so it holds.
 MAX_ITEMS = 5_000  # keys and values in one call
+# Nesting deeper than `/mcp` accepts (safe_json.MAX_DEPTH) is never read: it holds.
 MAX_NAME_CHARS = 100_000  # all argument names of one call together
 MAX_TEXT_CHARS = 4 * MAX_VALUE_CHARS  # text one condition reads: every value, every reading of it
 _COST_OF_A_SEARCH = 50  # a regex search on a short text costs about what 50 characters do
@@ -562,7 +565,7 @@ def _check_value(cond: Condition, value: Any, strict: bool = False, budget: list
 
 def _leaves(value: Any, depth: int = 0):
     """Every key and scalar inside the arguments (for the '*' path)."""
-    if depth > 32:
+    if depth > MAX_DEPTH:
         raise _Unchecked
     if isinstance(value, dict):
         for k, v in value.items():
@@ -606,7 +609,7 @@ def _pieces(value: Any, depth: int = 0) -> Iterator[list[Any]]:
     A list keeps its order (`["rm", "-rf", "/"]` is one piece).  The entries of an object
     do not: the agent chooses the order of the keys it sends, so each entry is a piece of
     its own (`{"argv": ["-rf", "/"], "program": "rm"}` is two)."""
-    if depth > 32:
+    if depth > MAX_DEPTH:
         raise _Unchecked
     if isinstance(value, dict):
         for k, v in value.items():
@@ -636,7 +639,7 @@ def _pieces(value: Any, depth: int = 0) -> Iterator[list[Any]]:
 def _named(args: Any, name: re.Pattern[str], depth: int = 0) -> Iterator[list[Any]]:
     """For each argument whose name matches (for a '~regex' path), the keys and scalars
     under it, in pieces (see _pieces)."""
-    if depth > 32:
+    if depth > MAX_DEPTH:
         raise _Unchecked
     if isinstance(args, dict):
         for k, v in args.items():
@@ -651,7 +654,7 @@ def _named(args: Any, name: re.Pattern[str], depth: int = 0) -> Iterator[list[An
 
 def _word_lists(value: Any, depth: int = 0) -> Iterator[str]:
     """Each list of plain values, as one line: ["rm", "-rf", "/"] → "rm -rf /"."""
-    if depth > 32:
+    if depth > MAX_DEPTH:
         raise _Unchecked
     if isinstance(value, list):
         if len(value) > 1 and all(isinstance(v, str) or _is_number(v) for v in value):

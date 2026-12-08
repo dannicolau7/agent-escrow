@@ -39,6 +39,8 @@ def hold_mode() -> str:
     "async" answer at once with "held as act_…"; the agent calls the
             escrow_get_result tool to get the outcome.  Works with any client
             timeout.
+            tools/list then shows no outputSchema, because the "held"
+            answer is not the tool's output.
     """
     mode = os.environ.get("ESCROW_HOLD_MODE", "wait").strip().lower()
     return mode if mode in ("wait", "async") else "wait"

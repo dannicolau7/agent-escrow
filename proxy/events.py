@@ -5,12 +5,15 @@ import json
 from collections.abc import AsyncGenerator
 from typing import Any
 
+from .safe_json import clean
+
 _subscribers: list[asyncio.Queue] = []
 
 
 def broadcast(event_type: str, data: dict[str, Any] | None = None) -> None:
     """Emit an SSE event to every connected subscriber.  Called from async context."""
-    payload = json.dumps({"type": event_type, **(data or {})})
+    # Cleaned so that a browser can always parse the event (no NaN, no half surrogate pairs).
+    payload = json.dumps(clean({"type": event_type, **(data or {})}))
     for q in list(_subscribers):
         try:
             q.put_nowait(payload)

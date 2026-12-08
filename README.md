@@ -73,7 +73,7 @@ See **[DEPLOY.md](DEPLOY.md)** for Docker Compose, HTTPS, Fly.io and the operati
 | `ESCROW_API_KEY` | Legacy single key, treated as `admin` |
 | `MCP_UPSTREAM_URL` | Streamable HTTP endpoint of the real MCP server |
 | `MCP_UPSTREAM_TOKEN` | Sent upstream as `Authorization: Bearer …` (the agent's escrow key is never forwarded) |
-| `MCP_UPSTREAM_TIMEOUT` | Seconds to wait for the upstream (default 30) |
+| `MCP_UPSTREAM_TIMEOUT` | Seconds to wait for the upstream (default 30). Set it above your slowest tool: a call that is sent and gets no answer in this time is recorded as **outcome unknown**, because it may still have run. See [Upstream errors and unknown outcomes](#upstream-errors-and-unknown-outcomes) |
 | `ESCROW_HOLD_TIMEOUT` | Seconds an action waits for review before auto-rejection (default 300) |
 | `ESCROW_HOLD_MODE` | `wait` (default): keep the agent's request open until a human decides. `async`: answer at once with "held as act_…"; the agent calls the `escrow_get_result` tool for the outcome. See [Client timeouts](#client-timeouts) |
 | `ESCROW_REJECTION_STYLE` | How a held call that will not run (rejected, or not reviewed in time) is reported in `wait` mode. `error` (default): a JSON-RPC error; most client libraries raise an exception. `tool_result`: a tool result marked `isError` with the reviewer's reason as text, so the model can read why and carry on. The call does not run either way |
@@ -97,7 +97,7 @@ See **[DEPLOY.md](DEPLOY.md)** for Docker Compose, HTTPS, Fly.io and the operati
 | approver | | ✓ | ✓ | |
 | admin | ✓ | ✓ | ✓ | ✓ |
 
-Send keys as `Authorization: Bearer <key>` or `X-Api-Key: <key>`. `?api_key=` is accepted only on `/api/events` (EventSource can't send headers).
+Send keys as `Authorization: Bearer <key>` or `X-Api-Key: <key>`. `?api_key=` is accepted only on `/api/events` (EventSource can't send headers). So that this key never reaches the logs, the proxy runs without uvicorn's access log (`--no-access-log`), and removes keys from URLs if the access log is turned on anyway.
 
 ## Risk classification
 
@@ -210,9 +210,10 @@ Commented examples in the file cover auto-approving read-only SQL, sensitive tab
 | Method | Path | Role | Description |
 |---|---|---|---|
 | `POST` | `/mcp` | agent | JSON-RPC 2.0 entry point for agents |
+| `DELETE` | `/mcp` | agent | End the MCP session named in `Mcp-Session-Id`. Forwarded upstream and audited (`session.ended` / `session.end_failed`) |
 | `GET` | `/api/pending` | viewer | Actions waiting for review |
 | `POST` | `/api/resolve` | approver | Approve or reject: `{"action_id", "decision": "APPROVED"\|"REJECTED", "rejection_reason"}` |
-| `GET` | `/api/history?limit=20` | viewer | Resolved actions, with execution outcome |
+| `GET` | `/api/history?limit=20` | viewer | Resolved actions, with execution outcome (`execution_status`: `SUCCEEDED`, `FAILED` or `UNKNOWN`) |
 | `GET` | `/api/events` | viewer | Server-Sent Events: `action_added`, `action_resolved` |
 | `GET` | `/api/audit` | viewer | Audit log (filter by `action_id`, `event_type`) |
 | `GET` | `/api/audit/export?format=csv\|jsonl&since=&until=` | admin | Download the audit log with hashes |
@@ -226,18 +227,60 @@ Commented examples in the file cover auto-approving read-only SQL, sensitive tab
 | `GET` | `/health` | public | Liveness check |
 | `GET` | `/docs` | public | Swagger UI |
 
+### What `/mcp` refuses to read
+
+Some request bodies are refused before the call is classified, stored or forwarded, because they hold values that cannot be stored or passed on safely:
+
+- **Text with half of a UTF-16 surrogate pair** (the JSON escape `\ud800` on its own, or the same as raw bytes). It is not valid Unicode. Answer: `-32600 Invalid Request`. A complete pair, such as an emoji written as two escapes, is fine.
+- **`NaN`, `Infinity`, `-Infinity`.** They are not JSON. Answer: `-32700 Parse error`.
+- **A number too large to represent**, such as `1e400`. Answer: `-32600 Invalid Request`.
+- **Lists or objects nested more than 100 levels deep**, counting the request itself. It is valid JSON, but a stored row like that made the same reviewer endpoints fail. Answer: `-32600 Invalid Request`.
+
+Each refusal is written to the audit log as `rpc.refused` with the reason only (`lone_surrogate`, `non_finite_literal`, `number_overflow`, `too_deeply_nested`); nothing from the body is recorded. With agent signatures on, the signature is still checked first.
+
+Before this check, one such request could make `/api/pending`, `/api/history` and `/api/audit` answer 500 for every reviewer. If a database already holds such a row, those endpoints and the live event stream now show it with each bad character replaced by `�` (U+FFFD) and each such number as the text `"NaN"`, `"Infinity"` or `"-Infinity"`, and anything nested deeper than a request may be as the text `"[nested too deeply to show]"`. The stored row and the audit hashes are not changed. An upstream reply holding such values or nested that deeply is reported to the agent as an invalid upstream response (`-32004`).
+
 ## Client timeouts
 
 Many MCP clients give up on a request after about 60 seconds; a human review can take minutes. Two ways to handle it:
 
-- **`wait` mode (default).** If the client accepts `text/event-stream` (Streamable HTTP clients do), a held call is answered with an SSE stream. While it waits, the proxy sends a `notifications/progress` message every `ESCROW_HEARTBEAT_SECONDS` if the request carried `_meta.progressToken` (or an SSE comment otherwise), then the final result. Clients that reset their timeout on progress (e.g. the MCP TypeScript SDK's `resetTimeoutOnProgress`) stay connected. If the client disconnects, the action is withdrawn (REJECTED, "Agent disconnected") so it can't run later with nobody waiting.
-- **`async` mode** (`ESCROW_HOLD_MODE=async`). Works with any client. A held call returns immediately (`isError: false`) with `structuredContent: {"status": "PENDING", "action_id": …}` and text telling the model it has **not** run yet. `tools/list` gains an `escrow_get_result` tool; the agent calls it with the `action_id` to get `PENDING`, `REJECTED`, or the tool's real result once approved. Approved calls run in the background, reusing the original MCP session. An agent can only read results of its own calls. Unreviewed actions expire after `ESCROW_HOLD_TIMEOUT`.
+- **`wait` mode (default).** If the client accepts `text/event-stream` (Streamable HTTP clients do), a held call is answered with an SSE stream. While it waits, the proxy sends a `notifications/progress` message every `ESCROW_HEARTBEAT_SECONDS` if the request carried `_meta.progressToken` (or an SSE comment otherwise), then the final result. Clients that reset their timeout on progress (e.g. the MCP TypeScript SDK's `resetTimeoutOnProgress`) stay connected. A client that does not accept `text/event-stream` gets one plain JSON answer when the review is over.
+
+  A held call is withdrawn as soon as the agent stops waiting for it, so it can't be approved and run later with nobody waiting:
+  - **The agent disconnects**, with either kind of answer: REJECTED, "Agent disconnected before review."
+  - **The agent sends `notifications/cancelled`** for the call and keeps the connection open, which is what the MCP SDKs do when their own request timeout runs out: REJECTED, "Agent cancelled the call before review." Only the agent that made the call can do this: the notification must come with the same API key and the same `Mcp-Session-Id` (or none on both), and name the JSON-RPC id of the held call. The notification is not passed to the upstream, which never saw that request. Any other `notifications/cancelled` is forwarded as before.
+
+  Both are in the audit log as `action.cancelled`. Once a reviewer has approved, the call is with the upstream and cannot be taken back: if the agent leaves then, the tool still runs to the end and its outcome is recorded (`action.executed` or `action.execution_failed`, with `result_delivered: false`). If the approval and the agent leaving land in the same instant, the approval stands but the call is not sent: the action shows as a failed run ("the agent was gone before the call was sent upstream") with an `action.not_sent` audit entry. If the proxy itself is shut down while the tool is running, the action is recorded as `execution_status: UNKNOWN` with an `action.execution_interrupted` audit entry: it was sent, and nobody knows how it ended.
+- **`async` mode** (`ESCROW_HOLD_MODE=async`). Works with any client timeout. A held call is answered at once, and the agent asks the `escrow_get_result` tool for the outcome. Approved calls run in the background, reusing the original MCP session. An agent can only read results of its own calls. Unreviewed actions expire after `ESCROW_HOLD_TIMEOUT`.
+
+  What the agent receives in `async` mode:
+
+  | When | Result |
+  |---|---|
+  | `tools/list` | The upstream's tools plus `escrow_get_result`. Every tool's `outputSchema` is removed (see below). |
+  | A call that is held | `isError: false`. `content`: text starting `HELD FOR HUMAN REVIEW`, saying the call has **not** run, with the `action_id`. `structuredContent` and `_meta["agentescrow/action"]`: `{"status": "PENDING", "action_id": "act_…", "tool_name": "…"}`. |
+  | `escrow_get_result`, still waiting | `isError: false`. `structuredContent` and `_meta["agentescrow/action"]`: `{"status": "PENDING", "action_id": …}`. Just after approval, while the tool runs: `{"status": "APPROVED", "action_id": …, "execution": "RUNNING"}`. |
+  | `escrow_get_result`, rejected or timed out | `isError: true`. `{"status": "REJECTED", "action_id": …, "reason": "…"}` in both places. |
+  | `escrow_get_result`, approved and run | The tool's own result: `content` and `structuredContent` exactly as the upstream returned them. Escrow adds only `_meta["agentescrow/action"]`: `{"status": "APPROVED", "action_id": …, "execution": "SUCCEEDED", "approved_by": "…"}`. |
+  | `escrow_get_result`, approved but the tool failed | `isError: true`. `{"status": "APPROVED", "action_id": …, "execution": "FAILED", "error": …}` in both places. |
+  | `escrow_get_result` with an unknown id, or another agent's | JSON-RPC error `-32602`, `Unknown action_id`. |
+
+  To tell whether an answer is final, read `_meta["agentescrow/action"]`: it is always escrow's (if the upstream sends that key itself, it is removed or replaced), while `structuredContent` belongs to the tool once the call has run. A result without it is the tool's own answer to a call that was not held. Escrow never adds fields to a tool's `structuredContent`.
+
+  Why `outputSchema` is removed: client libraries such as the official MCP SDKs check each result against the schema from `tools/list` and raise when it does not fit. The "held" answer is not the tool's output, so it cannot fit a schema with required fields. Without the schema the client accepts it and the agent gets its `action_id`. The tools' results are not changed. In `wait` mode schemas are passed on untouched, because there the answer to a held call is the tool's real result or an error.
 
 Use `async` when your client's request timeout is shorter than your reviewers' typical response time.
 
+## Upstream errors and unknown outcomes
+
+- **Outcome unknown.** If an approved call is sent upstream and no answer comes within `MCP_UPSTREAM_TIMEOUT`, nobody knows whether it ran. A slow refund may have gone through. It is recorded as `execution_status: UNKNOWN` (audit event `action.execution_unknown`, metric `escrow_executions_total{result="UNKNOWN"}`), not `FAILED`, and the dashboard shows "sent, outcome unknown". The agent gets error `-32001` whose message says the outcome is unknown and not to retry blindly; for a held call `error.data` is `{"escrow_execution": "UNKNOWN", "action_id": …}`. In `async` mode `escrow_get_result` reports `execution: "UNKNOWN"`. The proxy never sends the call again by itself. A call that could not be sent at all (no connection) is `FAILED`.
+- **Session gone.** When the upstream answers a request that carries `Mcp-Session-Id` with HTTP 404, the client gets HTTP 404 too, so it knows to initialize again.
+- **Other upstream HTTP errors** come back as a JSON-RPC error in an HTTP 200 answer. If the upstream sent a JSON-RPC error, its `code` and `message` are kept (the message is cut to 500 characters); otherwise the error is `-32002 Upstream HTTP error: <status>`. Upstream error bodies that are not JSON-RPC errors are never passed on.
+- **Ending a session.** `DELETE /mcp` with `Mcp-Session-Id` is forwarded so a stateful upstream can free the session. Only the session headers and `MCP_UPSTREAM_TOKEN` go upstream. The answer is the upstream's status with no body: 2xx, 404 (no such session) or 405 (the upstream does not let clients end sessions); anything else is 502, and a timeout is 504. With `ESCROW_AGENT_SIGNATURES=required` the DELETE must be signed like any other request; the signer forwards only POST today, so through it sessions end by the upstream's own timeout.
+
 ## Audit log
 
-Every hold, decision, timeout, auto-approved call, forwarded read, refused method and execution outcome is written to `audit_log`. Rows are hash-chained (HMAC-SHA256 with `ESCROW_AUDIT_KEY`), so editing or deleting a row is detected by `/api/audit/verify`. Without `ESCROW_AUDIT_KEY` the chain still detects edits, but someone with database access could rebuild it.
+Every hold, decision, timeout, withdrawal by the agent, auto-approved call, forwarded read, refused method, ended session and execution outcome (including "outcome unknown") is written to `audit_log`. Rows are hash-chained (HMAC-SHA256 with `ESCROW_AUDIT_KEY`), so editing or deleting a row is detected by `/api/audit/verify`. Without `ESCROW_AUDIT_KEY` the chain still detects edits, but someone with database access could rebuild it.
 
 ### Signed checkpoints
 

@@ -1,6 +1,6 @@
 # AgentEscrow — Roadmap & Tracking
 
-_Last updated: 2026-12-06 (argument rules for secrets, URLs, SQL and commands; `ESCROW_POLICY_PATH`)_
+_Last updated: 2026-12-08 (argument rules for secrets, URLs, SQL and commands; `ESCROW_POLICY_PATH`; fixes from trials against real MCP servers)_
 
 ## Now
 
@@ -44,10 +44,28 @@ _Last updated: 2026-12-06 (argument rules for secrets, URLs, SQL and commands; `
   - **How the newer version differs:** every request stands alone. No `initialize`, no `Mcp-Session-Id`, nothing to close. Each POST carries `Mcp-Protocol-Version` and `Mcp-Method`, and a `tools/call` also carries `Mcp-Name` with the tool's name. Client details travel in `params._meta`.
   - **What support would need:** (1) allow `server/discover`, which is read-only; (2) send `Mcp-Method` and `Mcp-Name` upstream, since the forwarder passes only the session and version headers today (inferred from the code, not tested); (3) **write `Mcp-Name` from the body the proxy classified, never copy the agent's header**. Otherwise a call could say `get_user` in the body and `delete_user` in the header.
   - **Open design question:** with no sessions, decide how `wait` and `async` hold modes should behave, and whether `escrow_get_result` still identifies the submitting agent well enough.
-- [ ] **Older-mode requests the proxy refuses.** Only `POST /mcp` exists. The client's `DELETE /mcp` (close session) gets 405, so sessions are not closed upstream; and its `GET /mcp` (a channel for server-initiated messages) is not supported either. Harmless in the test. Forward the close, and decide whether server-initiated messages should pass at all.
+- [ ] **Older-mode requests the proxy refuses.** The client's `GET /mcp` (a channel for server-initiated messages) is not supported. Decide whether server-initiated messages should pass at all.
+  - [x] **`DELETE /mcp` (close session) is forwarded** (2026-12-06). It used to get 405, so a stateful bridge kept one server process per agent session until its own timeout. Agent key required, audited, only the session headers and the upstream token go upstream.
+  - [ ] **The signer does not forward DELETE** (POST only, in both `proxy/signer.py` and `signer/main.go`). Behind it, sessions still end by the upstream's timeout. Change both signers together.
+  - [ ] **Sessions are not tied to the agent that opened them.** Any agent key that knows a session id can use or end that session; the proxy keeps no record of who opened it.
+
+### Found in trials against real MCP servers (2026-12-06)
+
+- [x] **A timeout after the call was sent is "outcome unknown", not "failed".** A 35-second tool behind a JSON-response upstream hit the 30-second `MCP_UPSTREAM_TIMEOUT`, was recorded FAILED and had in fact run. Now `execution_status: UNKNOWN`, audit event `action.execution_unknown`, shown in the dashboard, and the agent is told not to retry blindly.
+  - [ ] A connection that drops after the request was sent (not a timeout) is still recorded FAILED, though the tool may have run.
+- [x] **Upstream HTTP errors keep their meaning.** 404 for a session reaches the client as 404 ("initialize again"); other errors keep the upstream's JSON-RPC code and message. Other error bodies are never passed on.
+  - [ ] A `tools/call` sent without an id (a notification) is answered 200 with an empty result; a real server answers 202 with no body.
+- [x] **No key in the access log.** `/api/events?api_key=` was written by uvicorn's access log. The access log is now off in every start command, and keys are removed from URLs if it is turned on.
+  - [ ] Longer term: a short-lived ticket for the event stream instead of the key in the URL.
 - [x] **Regex cost.** Argument-rule patterns run on agent-supplied text. Four shipped patterns were quadratic (a 100,000-character argument took 3 to 30 s: `id_rsa.` repeated, a run of tabs in `isUrl`), and a call with thousands of odd paths took seconds. Fixed: bounded and possessive repeats, and a limit on what one call may make the rules read (5,000 keys and values, 400,000 characters per condition); past it the call is held. The worst input found now takes about 0.5 s. `test_shipped_argument_rules.py` keeps a limit on each.
 - [ ] **Request size.** `POST /mcp` reads a body of any size into memory before classifying it. Add a limit.
 - [ ] **Independent security review** before a customer relies on it. The checks so far were targeted probing, not a penetration test.
+
+## Done the week of 2026-11-30
+
+- [x] **One request could blind the reviewers.** Found in trials against a real MCP server (2026-12-06): a `tools/call` argument holding half of a UTF-16 surrogate pair (`\ud800`) was stored, and from then on `/api/pending`, `/api/history` and `/api/audit` answered 500 for everyone. `/mcp` now refuses such a body, and `NaN`, `Infinity` and numbers that overflow, before anything is classified, stored or forwarded, and audits the refusal without the body. The reviewer API, the audit export and the live event stream cope with a bad row that is already stored.
+- [x] **The same through nesting.** Found while checking the fix above: arguments nested about 1,500 lists deep are valid JSON, were stored, and made the same three endpoints answer 500. `/mcp` now refuses a body nested more than 100 levels deep, the reviewer API shows a too-deep part of an old row as a short note, and an upstream reply nested that deeply is an invalid response instead of a 500.
+- [x] **Wrong blame for a request that was never sent.** `1e400` or `NaN` in an argument came back as "Upstream MCP server returned an invalid response" although nothing had left the proxy. These are now refused at the door, and the forwarder reports a request it cannot encode as that, not as a bad reply.
 
 ## Done the week of 2026-11-23
 
@@ -72,6 +90,10 @@ _Last updated: 2026-12-06 (argument rules for secrets, URLs, SQL and commands; `
 So far everything is verified only by tests and a fake MCP server. Put the proxy between a real client (Claude Code / Claude Desktop) and a real MCP server (e.g. GitHub, a database) and run an actual task.
 
 - [x] **Client timeouts** _(fixed in PR #4: `ESCROW_HOLD_MODE=wait` sends progress heartbeats, `async` answers "held, check back" plus the `escrow_get_result` tool; a live 70 s review passed in both modes. Still to try with Claude Desktop / Claude Code)_.
+  - [x] **Async "held" answer and strict output schemas.** _Found with the official MCP SDK client against real servers: for a tool whose `outputSchema` has required fields the client rejected the "held" answer, so the agent never got its `action_id`. Fixed: `async` mode removes `outputSchema` from `tools/list`, and escrow's fields now live in `_meta["agentescrow/action"]` instead of being merged into the tool's `structuredContent`._
+- [x] **A held call the agent gave up on could still be approved and run** _(found in trials against real MCP servers; fixed on `fix/withdraw-held-call-when-agent-is-gone`)_. In `wait` mode a held call is now rejected and audited when the agent disconnects (plain JSON clients too, not only SSE clients) and when the agent sends `notifications/cancelled` for its own call, which is what the official SDK does on a timeout. An approved call that the agent walks away from still gets its outcome recorded, and one cut off by a shutdown is recorded as `UNKNOWN`.
+  - [ ] **A hard kill still leaves no outcome.** If the process is killed outright (`SIGKILL`, power loss) while a tool runs, the action stays APPROVED with no execution record. Writing a "sent upstream" audit row before the call would close this.
+  - [ ] **The Python SDK does not reset its timeout on progress heartbeats**, so with that client a review longer than its read timeout is always withdrawn. Use `async` mode there, or raise the timeout.
 - [ ] **stdio servers.** Most popular MCP servers only speak stdio. Confirm an HTTP bridge (`mcp-proxy` / `supergateway`) works smoothly in front of the upstream (the client side is item 4 below).
 - [x] **Risk levels.** _(Measured on 1,492 tool names from 48 public MCP servers, checked in as `test_data/real_tool_names.json`. Plain reads held in the default mode went from 76% to 28%; tools that are not plain reads passing: 0, pinned by `test_real_tool_names.py`. Executors are HIGH / SYSTEM, deletes are DESTRUCTIVE, money tools are FINANCIAL. Argument rules were done on 2026-12-06 against the same 48 servers, see above.)_
 - [ ] **Still held or still rough after that pass:** reads with no read verb (`maps_geocode`, `git_branch`, `browser_snapshot`, `pg_info`), read-only query tools (`kusto_query`, `monitor_metrics_query`), Azure's one-word namespace routers, and reads named with a word the hold lists take for a verb (`API-retrieve-a-block`, `linear_getProjectUpdateById`, `list_sessions`; outside the survey `list_open_issues`, `get_build`). The hold lists are deny lists: an unlisted verb behind a read verb (`get_frobnicate_user`) still passes in `verbs` mode. SQL tools are MEDIUM by name and rely on the SQL argument rules. `browser_drop` (drag and drop) is still labelled CRITICAL. A helper that prints an upstream's `tools/list` with a suggested `always_allow` for a person to confirm would close most of this.

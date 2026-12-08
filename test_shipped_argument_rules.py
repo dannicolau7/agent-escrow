@@ -246,8 +246,9 @@ def test_secret_file_rule_holds_what_it_cannot_check(path):
 
 
 def test_secret_file_rule_holds_arguments_nested_too_deep_to_check():
+    # Deeper than `/mcp` lets in (safe_json.MAX_DEPTH): the rules stop reading there.
     deep: dict = {"path": "README.md"}
-    for _ in range(40):
+    for _ in range(60):
         deep = {"path": [deep]}
     _held("read_file", deep)
 

@@ -12,14 +12,22 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import agent_identity, db, logs, settings
+from . import agent_identity, db, logs, safe_json, settings
 from .auth import api_key_middleware, require_agent
 from .config import classify_tool_call, load_policy, policy_source
 from .events import broadcast
-from .forwarder import forward_full
+from .forwarder import end_session, forward_full
 from .logs import log
 from .notifications import notify_agent_signature, schedule
-from .proxy_engine import RESULT_TOOL, RESULT_TOOL_DEFINITION, expire_async_holds, get_result, process_mcp_call
+from .proxy_engine import (
+    RESULT_TOOL,
+    RESULT_TOOL_DEFINITION,
+    expire_async_holds,
+    get_result,
+    interrupt_running,
+    process_mcp_call,
+    withdraw_cancelled,
+)
 from .routes_ui import router as ui_router
 
 # MCP methods that are passed straight through without escrow.  These are the
@@ -82,6 +90,8 @@ async def lifespan(app: FastAPI):
     sweeper.cancel()
     with contextlib.suppress(asyncio.CancelledError):
         await sweeper
+    # An approved call that is still running upstream gets its "interrupted" record now.
+    await interrupt_running()
 
 
 async def _sweep_expired_holds(interval: float = 15.0) -> None:
@@ -109,7 +119,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins(),
     allow_credentials=False,  # auth uses headers, never cookies
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "X-Api-Key", "Content-Type", "Mcp-Session-Id", "Mcp-Protocol-Version"],
     expose_headers=["Mcp-Session-Id"],
 )
@@ -175,9 +185,21 @@ async def handle_mcp(request: Request):
     if refusal is not None:
         return refusal
     try:
-        payload = json.loads(raw)
-    except Exception:
-        return _rpc_error(None, -32700, "Parse error")
+        # Refuses text and numbers that cannot be stored or sent on (see safe_json), here at
+        # the door: before the call is classified, stored, audited or forwarded.
+        payload = safe_json.parse_request(raw)
+    except safe_json.RefusedBody as refused:
+        if refused.reason is not None:
+            actor = getattr(request.state, "key_label", None)
+            # The reason only. Nothing from the body goes into the audit log or the log line.
+            db.insert_audit_log(
+                "rpc.refused",
+                actor=actor,
+                ip_address=request.client.host if request.client else None,
+                detail={"reason": refused.reason},
+            )
+            log.warning("rpc.refused", extra={"reason": refused.reason, "actor": actor})
+        return _rpc_error(refused.rpc_id, refused.code, refused.message)
 
     if not isinstance(payload, dict):
         return _rpc_error(None, -32600, "Invalid Request: expected an object")
@@ -196,6 +218,14 @@ async def handle_mcp(request: Request):
             log.warning("rpc.refused", extra={"method": method, "actor": submitter})
             return _rpc_error(rpc_id, -32601, f"Method not allowed through escrow: {method}")
 
+        if method == "notifications/cancelled":
+            # An agent that gives up on its own held call withdraws it.  The upstream never
+            # saw that request, so there is nothing to tell it.
+            note = payload.get("params")
+            request_id = note.get("requestId") if isinstance(note, dict) else None
+            if withdraw_cancelled(submitter, request.headers.get("mcp-session-id"), request_id, client_ip):
+                return Response(status_code=202)
+
         if method in _AUDITED_PASSTHROUGH:
             db.insert_audit_log(
                 "rpc.forwarded",
@@ -209,7 +239,7 @@ async def handle_mcp(request: Request):
         body = result.body
         if method == "tools/list" and settings.hold_mode() == "async":
             body = _with_result_tool(body)
-        return JSONResponse(body, headers=result.headers)
+        return JSONResponse(body, status_code=result.status_code, headers=result.headers)
 
     params = payload.get("params")
     if not isinstance(params, dict):
@@ -225,11 +255,13 @@ async def handle_mcp(request: Request):
     if params["name"] == RESULT_TOOL:
         return get_result(rpc_id, (args or {}).get("action_id"), submitter, getattr(request.state, "role", ""))
 
+    outcome: dict = {}
     call = process_mcp_call(
         payload,
         forward_headers=dict(request.headers),
         submitted_by=submitter,
         ip_address=client_ip,
+        outcome=outcome,
     )
 
     # Wait mode + a client that accepts SSE + a call that will be held:
@@ -247,15 +279,104 @@ async def handle_mcp(request: Request):
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
-    return await call
+    return await _answer_unless_client_gone(request, call, outcome)
+
+
+async def _client_gone(request: Request) -> None:
+    """Return once the client has closed the connection."""
+    while True:
+        message = await request.receive()
+        if message["type"] == "http.disconnect":
+            return
+
+
+async def _answer_unless_client_gone(request: Request, call, outcome: dict | None = None):
+    """Plain-JSON answer to a tool call, given up as soon as the client disconnects.
+
+    Cancelling the call rejects it if it is still on hold, exactly as on the SSE path.  A
+    call that is already with the upstream is not stopped; its outcome is still recorded.
+    """
+    task = asyncio.ensure_future(call)
+    gone = asyncio.ensure_future(_client_gone(request))
+    try:
+        await asyncio.wait({task, gone}, return_when=asyncio.FIRST_COMPLETED)
+        if not task.done():
+            task.cancel()
+            await asyncio.wait({task})
+        if task.cancelled():
+            return Response(status_code=204)  # nobody is there to read it
+        # 404 from the upstream on a call with a session id: the session is gone and
+        # the client must see the status to know it has to initialize again.
+        return JSONResponse(task.result(), status_code=(outcome or {}).get("http_status", 200))
+    finally:
+        gone.cancel()
+        if not task.done():
+            task.cancel()
+
+
+# A session id is an opaque token of visible ASCII (MCP spec).  The length cap is ours.
+_MAX_SESSION_ID_CHARS = 512
+
+
+@app.delete("/mcp", dependencies=[Depends(require_agent)])
+async def end_mcp_session(request: Request):
+    """End an MCP session: forward the client's DELETE to the upstream.
+
+    Without this a stateful upstream keeps every session (and whatever it
+    started for it) until its own timeout.  Only the session headers and
+    MCP_UPSTREAM_TOKEN go upstream; nothing from the upstream's answer comes
+    back except its status.
+    """
+    raw = await request.body()
+    refusal = _check_agent_signature(request, raw)
+    if refusal is not None:
+        return refusal
+
+    session_id = request.headers.get("mcp-session-id", "")
+    if (
+        not session_id
+        or len(session_id) > _MAX_SESSION_ID_CHARS
+        or not all(0x21 <= ord(ch) <= 0x7E for ch in session_id)
+    ):
+        return JSONResponse(status_code=400, content={"detail": "DELETE /mcp needs a valid Mcp-Session-Id header."})
+
+    actor = getattr(request.state, "key_label", None)
+    client_ip = request.client.host if request.client else None
+    result = await end_session(dict(request.headers))
+    ended = 200 <= result.status_code < 300
+    db.insert_audit_log(
+        "session.ended" if ended else "session.end_failed",
+        actor=actor,
+        ip_address=client_ip,
+        detail={"session_id": session_id, "upstream_status": result.upstream_status, "status": result.status_code},
+    )
+    log.info(
+        "session.ended" if ended else "session.end_failed",
+        extra={"actor": actor, "upstream_status": result.upstream_status, "status": result.status_code},
+    )
+    if ended:
+        return Response(status_code=result.status_code)
+    return JSONResponse(status_code=result.status_code, content={"detail": result.detail})
 
 
 def _with_result_tool(body: dict) -> dict:
-    """Advertise escrow_get_result alongside the upstream's tools (async mode)."""
+    """Rewrite tools/list for async mode.
+
+    Adds escrow_get_result, and removes every tool's outputSchema.  In async mode the
+    first answer to a held call is the "held for review" notice, not the tool's output,
+    so it cannot match the tool's schema.  Clients that check results against the
+    advertised schema (the official MCP SDKs do) would raise and the agent would never
+    get the action_id.  Results themselves are not changed: structuredContent still
+    comes back exactly as the upstream sent it.
+    """
     result = body.get("result")
     if not isinstance(result, dict) or not isinstance(result.get("tools"), list):
         return body
-    tools = [t for t in result["tools"] if not (isinstance(t, dict) and t.get("name") == RESULT_TOOL)]
+    tools = [
+        {k: v for k, v in t.items() if k != "outputSchema"} if isinstance(t, dict) else t
+        for t in result["tools"]
+        if not (isinstance(t, dict) and t.get("name") == RESULT_TOOL)
+    ]
     return {**body, "result": {**result, "tools": [*tools, RESULT_TOOL_DEFINITION]}}
 
 
@@ -266,7 +387,9 @@ async def _stream_until_decided(call, progress_token):
     `notifications/progress` messages, which MCP clients can use to reset
     their request timeout.  Without one they are SSE comments that only keep
     proxies and load balancers from closing the connection.  If the client
-    disconnects, the held call is cancelled and its action rejected.
+    disconnects, the held call is cancelled and its action rejected.  The
+    stream also ends when the agent withdraws the call with
+    notifications/cancelled; the final message then says it did not run.
     """
     task = asyncio.ensure_future(call)
     beats = 0
