@@ -4,10 +4,12 @@ Run:  python scripts/fake_upstream.py            # http://127.0.0.1:4101/mcp
 It answers initialize / tools/list / tools/call over SSE, issues a session id,
 and echoes what it received so you can see exactly what the proxy forwarded.
 Set FAKE_UPSTREAM_FAIL=1 to make every tools/call return isError.
+Set FAKE_UPSTREAM_DELAY=2 to make every tools/call take that many seconds.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import uuid
@@ -27,6 +29,8 @@ TOOLS = [
 app = FastAPI(title="fake MCP upstream")
 # Last request seen, for tests: GET /_last
 _last: dict = {}
+# Every method received, in order, for tests: GET /_methods
+_methods: list = []
 
 
 def _sse(message: dict, session_id: str) -> Response:
@@ -39,10 +43,16 @@ async def last():
     return _last
 
 
+@app.get("/_methods")
+async def methods():
+    return _methods
+
+
 @app.post("/mcp")
 async def mcp(request: Request):
     payload = await request.json()
     session_id = request.headers.get("mcp-session-id") or f"sess-{uuid.uuid4().hex[:8]}"
+    _methods.append(payload.get("method"))
     _last.clear()
     _last.update(
         payload=payload,
@@ -69,6 +79,7 @@ async def mcp(request: Request):
         name = payload.get("params", {}).get("name")
         args = payload.get("params", {}).get("arguments", {})
         failed = os.environ.get("FAKE_UPSTREAM_FAIL") == "1"
+        await asyncio.sleep(float(os.environ.get("FAKE_UPSTREAM_DELAY", "0")))
         result = {
             "content": [
                 {

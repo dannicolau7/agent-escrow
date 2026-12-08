@@ -59,6 +59,9 @@ _Last updated: 2026-12-05 (a rejection can come back as a tool result)_
 So far everything is verified only by tests and a fake MCP server. Put the proxy between a real client (Claude Code / Claude Desktop) and a real MCP server (e.g. GitHub, a database) and run an actual task.
 
 - [x] **Client timeouts** _(fixed in PR #4: `ESCROW_HOLD_MODE=wait` sends progress heartbeats, `async` answers "held, check back" plus the `escrow_get_result` tool; a live 70 s review passed in both modes. Still to try with Claude Desktop / Claude Code)_.
+- [x] **A held call the agent gave up on could still be approved and run** _(found in trials against real MCP servers; fixed on `fix/withdraw-held-call-when-agent-is-gone`)_. In `wait` mode a held call is now rejected and audited when the agent disconnects (plain JSON clients too, not only SSE clients) and when the agent sends `notifications/cancelled` for its own call, which is what the official SDK does on a timeout. An approved call that the agent walks away from still gets its outcome recorded, and one cut off by a shutdown is recorded as `UNKNOWN`.
+  - [ ] **A hard kill still leaves no outcome.** If the process is killed outright (`SIGKILL`, power loss) while a tool runs, the action stays APPROVED with no execution record. Writing a "sent upstream" audit row before the call would close this.
+  - [ ] **The Python SDK does not reset its timeout on progress heartbeats**, so with that client a review longer than its read timeout is always withdrawn. Use `async` mode there, or raise the timeout.
 - [ ] **stdio servers.** Most popular MCP servers only speak stdio. Confirm an HTTP bridge (`mcp-proxy` / `supergateway`) works smoothly in front of the upstream (the client side is item 4 below).
 - [ ] **Risk levels.** Check that the classifier's choices feel right on real tool names; tune `proxy/policies.yaml`.
 

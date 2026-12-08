@@ -60,6 +60,11 @@ export default function HistoryTable({ items }: { items: EscrowAction[] }) {
                       · run failed
                     </span>
                   )}
+                  {approved && item.execution_status === 'UNKNOWN' && (
+                    <span className="ml-2 text-xs font-normal text-amber-400" title={item.execution_result ?? ''}>
+                      · interrupted, outcome unknown
+                    </span>
+                  )}
                   {approved && item.execution_status === 'SUCCEEDED' && (
                     <span className="ml-2 text-xs font-normal text-gray-400">· ran</span>
                   )}

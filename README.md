@@ -165,14 +165,20 @@ Shipped rules hold destructive SQL (`DROP`, `DELETE`, … → CRITICAL; `INSERT`
 
 Many MCP clients give up on a request after about 60 seconds; a human review can take minutes. Two ways to handle it:
 
-- **`wait` mode (default).** If the client accepts `text/event-stream` (Streamable HTTP clients do), a held call is answered with an SSE stream. While it waits, the proxy sends a `notifications/progress` message every `ESCROW_HEARTBEAT_SECONDS` if the request carried `_meta.progressToken` (or an SSE comment otherwise), then the final result. Clients that reset their timeout on progress (e.g. the MCP TypeScript SDK's `resetTimeoutOnProgress`) stay connected. If the client disconnects, the action is withdrawn (REJECTED, "Agent disconnected") so it can't run later with nobody waiting.
+- **`wait` mode (default).** If the client accepts `text/event-stream` (Streamable HTTP clients do), a held call is answered with an SSE stream. While it waits, the proxy sends a `notifications/progress` message every `ESCROW_HEARTBEAT_SECONDS` if the request carried `_meta.progressToken` (or an SSE comment otherwise), then the final result. Clients that reset their timeout on progress (e.g. the MCP TypeScript SDK's `resetTimeoutOnProgress`) stay connected. A client that does not accept `text/event-stream` gets one plain JSON answer when the review is over.
+
+  A held call is withdrawn as soon as the agent stops waiting for it, so it can't be approved and run later with nobody waiting:
+  - **The agent disconnects**, with either kind of answer: REJECTED, "Agent disconnected before review."
+  - **The agent sends `notifications/cancelled`** for the call and keeps the connection open, which is what the MCP SDKs do when their own request timeout runs out: REJECTED, "Agent cancelled the call before review." Only the agent that made the call can do this: the notification must come with the same API key and the same `Mcp-Session-Id` (or none on both), and name the JSON-RPC id of the held call. The notification is not passed to the upstream, which never saw that request. Any other `notifications/cancelled` is forwarded as before.
+
+  Both are in the audit log as `action.cancelled`. Once a reviewer has approved, the call is with the upstream and cannot be taken back: if the agent leaves then, the tool still runs to the end and its outcome is recorded (`action.executed` or `action.execution_failed`, with `result_delivered: false`). If the approval and the agent leaving land in the same instant, the approval stands but the call is not sent: the action shows as a failed run ("the agent was gone before the call was sent upstream") with an `action.not_sent` audit entry. If the proxy itself is shut down while the tool is running, the action is recorded as `execution_status: UNKNOWN` with an `action.execution_interrupted` audit entry: it was sent, and nobody knows how it ended.
 - **`async` mode** (`ESCROW_HOLD_MODE=async`). Works with any client. A held call returns immediately (`isError: false`) with `structuredContent: {"status": "PENDING", "action_id": …}` and text telling the model it has **not** run yet. `tools/list` gains an `escrow_get_result` tool; the agent calls it with the `action_id` to get `PENDING`, `REJECTED`, or the tool's real result once approved. Approved calls run in the background, reusing the original MCP session. An agent can only read results of its own calls. Unreviewed actions expire after `ESCROW_HOLD_TIMEOUT`.
 
 Use `async` when your client's request timeout is shorter than your reviewers' typical response time.
 
 ## Audit log
 
-Every hold, decision, timeout, auto-approved call, forwarded read, refused method and execution outcome is written to `audit_log`. Rows are hash-chained (HMAC-SHA256 with `ESCROW_AUDIT_KEY`), so editing or deleting a row is detected by `/api/audit/verify`. Without `ESCROW_AUDIT_KEY` the chain still detects edits, but someone with database access could rebuild it.
+Every hold, decision, timeout, withdrawal by the agent, auto-approved call, forwarded read, refused method and execution outcome (including "interrupted, outcome unknown") is written to `audit_log`. Rows are hash-chained (HMAC-SHA256 with `ESCROW_AUDIT_KEY`), so editing or deleting a row is detected by `/api/audit/verify`. Without `ESCROW_AUDIT_KEY` the chain still detects edits, but someone with database access could rebuild it.
 
 ### Signed checkpoints
 
