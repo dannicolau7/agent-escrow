@@ -13,6 +13,9 @@ const RISK_BADGE: Record<string, string> = {
 
 const CATEGORY_COLOR: Record<string, string> = {
   DATABASE:      'text-blue-400',
+  DESTRUCTIVE:   'text-red-400',
+  SENSITIVE:     'text-orange-400',
+  NETWORK:       'text-cyan-400',
   FINANCIAL:     'text-amber-400',
   COMMUNICATION: 'text-purple-400',
   SYSTEM:        'text-red-400',
