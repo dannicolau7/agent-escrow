@@ -23,7 +23,7 @@ from typing import Any
 
 import httpx
 
-from . import settings
+from . import safe_json, settings
 
 # Injected by tests to avoid real network I/O.
 _test_transport: Any = None
@@ -129,7 +129,7 @@ def _parse_sse(text: str, rpc_id: Any) -> dict | None:
                 msg = json.loads("\n".join(data_lines))
                 if isinstance(msg, dict):
                     messages.append(msg)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, RecursionError):  # RecursionError: nested absurdly deep
                 pass
             data_lines = []
     responses = [m for m in messages if "result" in m or "error" in m]
@@ -177,9 +177,19 @@ async def forward_full(payload: dict, headers: dict | None = None) -> ForwardRes
 
     timeout = _upstream_timeout()
 
+    # Encode the request here, outside the block below, so that a request we cannot encode is
+    # never reported as a bad reply from the upstream. /mcp refuses such bodies at the door;
+    # this is for a request stored before that check existed.
+    try:
+        content = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    except ValueError:
+        return _error(
+            rpc_id, -32600, "The request holds text or a number that cannot be sent on. Nothing was forwarded."
+        )
+
     try:
         async with httpx.AsyncClient(**client_kwargs) as client:
-            resp = await client.post(upstream_url, json=payload, headers=out_headers, timeout=timeout)
+            resp = await client.post(upstream_url, content=content, headers=out_headers, timeout=timeout)
             if resp.status_code >= 400:
                 return _http_error(resp, rpc_id, had_session="mcp-session-id" in out_headers)
             resp.raise_for_status()
@@ -193,7 +203,9 @@ async def forward_full(payload: dict, headers: dict | None = None) -> ForwardRes
                 body = _parse_sse(resp.text, rpc_id)
             else:
                 body = resp.json()
-            if not isinstance(body, dict):
+            # A reply we could not pass on or store (half a surrogate pair, NaN, nesting deep
+            # enough to exhaust the stack) is invalid too.
+            if not isinstance(body, dict) or safe_json.too_deep(body) or not safe_json.encodable(body):
                 return _error(rpc_id, -32004, "Upstream MCP server returned an invalid response.")
             return ForwardResult(body, headers=back)
     except (httpx.ConnectTimeout, httpx.PoolTimeout):
@@ -214,7 +226,7 @@ async def forward_full(payload: dict, headers: dict | None = None) -> ForwardRes
         return _error(rpc_id, -32002, f"Upstream HTTP error: {exc.response.status_code}")
     except httpx.RequestError as exc:
         return _error(rpc_id, -32003, f"Could not reach upstream MCP server: {exc}")
-    except ValueError:
+    except (ValueError, RecursionError):
         return _error(rpc_id, -32004, "Upstream MCP server returned an invalid response.")
 
 

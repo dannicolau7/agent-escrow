@@ -152,7 +152,23 @@ async def _send_and_record(
         detail=detail,
     )
     log.info(event, extra={"action_id": action_id, "tool_name": tool_name})
-    return body
+    return _without_escrow_meta(body)
+
+
+def _without_escrow_meta(body: dict) -> dict:
+    """Drop `_meta["agentescrow/action"]` from a result the upstream sent.
+
+    That key is escrow's: agents read it to tell "held", "rejected" and "ran" apart.  An
+    upstream must not be able to set it on a result that goes straight back to the agent
+    (a call that was not held, or an approved call in wait mode).  Nothing else changes.
+    """
+    result = body.get("result")
+    if not isinstance(result, dict):
+        return body
+    meta = result.get("_meta")
+    if not isinstance(meta, dict) or META_KEY not in meta:
+        return body
+    return {**body, "result": {**result, "_meta": {k: v for k, v in meta.items() if k != META_KEY}}}
 
 
 RESULT_TOOL = "escrow_get_result"
@@ -162,7 +178,7 @@ RESULT_TOOL_DEFINITION = {
     "description": (
         "Get the outcome of a tool call that AgentEscrow held for human review. "
         "Call it with the action_id from the 'held for review' message. "
-        "status is PENDING (ask again in ~10 seconds), REJECTED, or APPROVED with the tool's real result. "
+        "The answer is PENDING (ask again in ~10 seconds), REJECTED, or the tool's real result once approved. "
         "APPROVED with execution UNKNOWN means the call was sent and may have run: do not retry it blindly."
     ),
     "inputSchema": {
@@ -170,12 +186,25 @@ RESULT_TOOL_DEFINITION = {
         "properties": {"action_id": {"type": "string", "description": "The act_… id of the held call"}},
         "required": ["action_id"],
     },
+    # No outputSchema on purpose: an approved call's answer is the held tool's own result.
 }
+
+# Where escrow puts its own fields in a tool result: `result._meta["agentescrow/action"]`.
+# They never go into a real result's structuredContent, which belongs to the tool and
+# may have a strict schema (required fields, additionalProperties: false).
+META_KEY = "agentescrow/action"
 
 
 def _held_result(rpc_id: Any, action_id: str, tool_name: str, risk_level: str) -> dict:
     """Immediate answer to a held call in async mode.  Not an error: the call
-    was accepted for review but has NOT run yet."""
+    was accepted for review but has NOT run yet.
+
+    This is not the tool's output, so it cannot match the tool's outputSchema.  That is
+    why tools/list drops outputSchema in async mode (`main._with_result_tool`): a client
+    that checks results against the schema would otherwise throw this answer away and
+    the agent would never see the action_id.
+    """
+    held = {"status": "PENDING", "action_id": action_id, "tool_name": tool_name}
     text = (
         f"HELD FOR HUMAN REVIEW: {tool_name} ({risk_level}) has NOT run yet. "
         f"action_id={action_id}. Call the `{RESULT_TOOL}` tool with "
@@ -187,8 +216,9 @@ def _held_result(rpc_id: Any, action_id: str, tool_name: str, risk_level: str) -
         "id": rpc_id,
         "result": {
             "content": [{"type": "text", "text": text}],
-            "structuredContent": {"status": "PENDING", "action_id": action_id, "tool_name": tool_name},
+            "structuredContent": held,
             "isError": False,
+            "_meta": {META_KEY: dict(held)},
         },
     }
 
@@ -429,7 +459,12 @@ def get_result(rpc_id: Any, action_id: Any, caller: str | None, caller_role: str
         return {
             "jsonrpc": "2.0",
             "id": rpc_id,
-            "result": {"content": [{"type": "text", "text": text}], "structuredContent": data, "isError": is_error},
+            "result": {
+                "content": [{"type": "text", "text": text}],
+                "structuredContent": data,
+                "isError": is_error,
+                "_meta": {META_KEY: dict(data)},
+            },
         }
 
     if not isinstance(action_id, str) or not action_id:
@@ -469,10 +504,20 @@ def get_result(rpc_id: Any, action_id: Any, caller: str | None, caller_role: str
     except json.JSONDecodeError:
         upstream = {"result": {"content": [{"type": "text", "text": row.get("execution_result") or ""}]}}
     if row["execution_status"] == "SUCCEEDED" and isinstance(upstream.get("result"), dict):
+        # The tool's own result, content and structuredContent exactly as the upstream sent
+        # them.  Escrow's fields go in _meta: merged into structuredContent they would break
+        # a strict output schema and could overwrite a field of the same name.
         result: dict[str, Any] = dict(upstream["result"])
-        meta: dict[str, Any] = dict(result.get("structuredContent") or {})
-        meta.update(escrow_status="APPROVED", action_id=action_id, approved_by=row.get("resolved_by"))
-        result["structuredContent"] = meta
+        upstream_meta = result.get("_meta")
+        result["_meta"] = {
+            **(upstream_meta if isinstance(upstream_meta, dict) else {}),
+            META_KEY: {
+                "status": "APPROVED",
+                "action_id": action_id,
+                "execution": "SUCCEEDED",
+                "approved_by": row.get("resolved_by"),
+            },
+        }
         return {"jsonrpc": "2.0", "id": rpc_id, "result": result}
     err = upstream.get("error") or (upstream.get("result") or {}).get("content")
     if row["execution_status"] == EXECUTION_UNKNOWN:

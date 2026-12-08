@@ -79,7 +79,7 @@ See **[DEPLOY.md](DEPLOY.md)** for Docker Compose, HTTPS, Fly.io and the operati
 | `ESCROW_REJECTION_STYLE` | How a held call that will not run (rejected, or not reviewed in time) is reported in `wait` mode. `error` (default): a JSON-RPC error; most client libraries raise an exception. `tool_result`: a tool result marked `isError` with the reviewer's reason as text, so the model can read why and carry on. The call does not run either way |
 | `ESCROW_HEARTBEAT_SECONDS` | Wait mode: interval of progress heartbeats on streamed responses (default 15) |
 | `ESCROW_CORS_ORIGINS` | Comma-separated browser origins allowed to call the API (default: same origin; `localhost:3000` in dev) |
-| `ESCROW_AUTO_APPROVE` | `verbs` (default): tools on `always_allow`, or whose name starts with a read verb, run without review. `listed`: only tools on `always_allow` do; everything else is held. Use `listed` in production |
+| `ESCROW_AUTO_APPROVE` | `verbs` (default): tools on `always_allow`, or whose name reads as a plain read, run without review. `listed`: only tools on `always_allow` do; everything else is held. Use `listed` in production, with your own `always_allow` (the shipped list is an example: see "The shipped lists are examples") |
 | `ESCROW_AUDIT_KEY` | Secret for the audit hash chain. Stops someone with database access rebuilding it, but the log can then only be checked by someone who holds the secret |
 | `ESCROW_AGENT_SIGNATURES` | `off` (default), `warn` or `required`: whether each agent must sign every request with its own key. See [Agent signatures](#agent-signatures) |
 | `ESCROW_PUBLIC_AUTHORITY` | The host (and port) agents call, if a proxy in front rewrites the `Host` header. Used when checking agent signatures |
@@ -102,18 +102,52 @@ Send keys as `Authorization: Bearer <key>` or `X-Api-Key: <key>`. `?api_key=` is
 
 Tool names are split into words (`get_user`, `get-user` and `getUser` all become `get user`). Rules in `proxy/policies.yaml`, highest precedence first:
 
-1. `always_hold` / `always_allow` — exact tool names.
-2. **Read verb first** (`get`, `list`, `search`, `read`, `describe`) and no chaining word (`and`, `then`, `or`, …) → auto-approved, unless a destructive word appears (`get_user_delete` is held). Names that hand over secrets or a shell (`get_secret`, `list_api_keys`, `read_env`) and names with a state-changing word after the verb (`get_config_set`, `read_exec`) are held too. With `ESCROW_AUTO_APPROVE=listed` this step is skipped: only `always_allow` runs without review, because a name is not proof of what a tool does.
-3. Mutation word lists, first match wins:
+1. `always_hold` / `always_allow` — exact tool names. A name made of the same words as an `always_hold` entry (`getNetworkRequest`, `get-network-request`, a trailing space) is held like the entry; `always_allow` stays exact. An `always_hold` entry can carry the label the reviewer sees: `{name: deploy_one_off_dyno, risk_level: HIGH, category: SYSTEM}`. A plain name gets the label the word lists give it.
+2. **Reads by name** → auto-approved. The name must be written in ASCII letters, digits and `_ - . / :` only (a look-alike letter, a zero-width character or a trailing space holds it), have no chaining word (`and`, `then`, `or`, …) and take one of three forms:
+   - **Read verb first**: `get`, `list`, `search`, `read`, `describe`, `find`, `retrieve`, `count`, `show`, `view` (`get_user`, `find_projects`).
+   - **A listed namespace, then a read verb**: `jira_get_issue`, `linear_getIssues`, `API-get-user`, `kv_list`. The namespaces are the `read_namespaces` list: vendor and product prefixes of public servers. Add your own server's prefix; only the first word is compared and one word is skipped. `api` names no product (`generic_namespaces`), so behind it the read verb needs a word after it that names what is read: `API-get-user` passes; `api_get`, `api_get_request`, `api_get_v2` and `api_user_list` are held.
+   - **A listed namespace, and a read verb as the last word** (`get`, `list`, `describe`, `show`, `search`): `storage_account_list`, `sql_db_get`. This form is the strictest: any mutation word after the namespace holds the call (`storage_message_post_list`), and so does a name of more than 6 words.
+
+   `count`, `show` and `view` are nouns as well as verbs (`noun_read_verbs`), so a name led by one of them is checked as strictly as the last form: `view_file` and `count_rows` pass, `view_update`, `count_increment` and `slack_view_push` are held.
+
+   A read verb anywhere else never counts: `azurebackup_governance_soft-delete`, `appconfig_kv_lock_set`, `mark_read` and `widget_account_list` (no listed namespace) are held. In every form a destructive word holds the call (`get_user_delete`, `jira_get_issue_delete`), and so do names that hand over secrets or a shell (`get_secret`, `list_api_keys`, `read_env`, `get_otp`, `read_clipboard`, `retrieve_session`, `list_environment_variables`), names with a state-changing word (`get_config_set`, `read_exec`, `find_replace`, `list_update`, `list_move`) and names with a `state_words` verb (`get_export`, `jira_get_download`, `compute_vm_reboot_get`, `kv_lock_get`). `fetch`, `query`, `execute`, `export` and `download` are not read verbs: they fetch URLs, run SQL or code, or move data out; a read verb straight before `url` is held for the same reason (`read_url`, `api_get_url`), and so is a read taken from an address (`get_content_from_url`, `get_page_by_url`).
+
+   Hold words are also found behind a digit, a version or a change of case (`get_delete2`, `kv_deletev2_get`, `get_DELETEuser`), and the destructive, secret and code-running ones glued to another word (`get_deleteall`, `keyvault_secretvalue_get`, `get_user_deletion`). Any hold word with `all` stuck to it counts as that word (`get_updateall`, `mysql_server_killall_list`); other words glued to a milder hold word are not found (`get_updateuser`, `get_sendmail` pass).
+
+   These lists are deny lists: a verb nobody listed still passes behind a read verb (`get_frobnicate`), and a few words that real reads use as nouns are held only in some positions (`run` straight after the read verb: `search_run` is held, `get_workflow_run` passes; `commit` and `query` only in the last-word form). With `ESCROW_AUTO_APPROVE=listed` this whole step is skipped: only `always_allow` runs without review, because a name is not proof of what a tool does.
+3. Mutation word lists. Every list is checked and the highest risk gives the label:
 
 | Risk | Example words | Category |
 |---|---|---|
-| CRITICAL | delete, drop, destroy, purge, remove, erase, wipe, kill | DATABASE |
-| HIGH | refund, charge, transfer, pay, withdraw, purchase | FINANCIAL |
-| MEDIUM | send, email, notify, publish, post | COMMUNICATION |
+| CRITICAL | delete, drop, destroy, purge, remove, erase, wipe, kill, reset | DESTRUCTIVE |
+| HIGH | rollback, revert, cleanup, unlink, logout, clear, flush | DESTRUCTIVE |
+| HIGH | exec, execute, eval, shell, bash, ssh, psql, kubectl, helm, command, script; `start_process`, `call_aws` | SYSTEM |
+| HIGH | secret, credential, password, token, key (not a keyboard key: `press_key` is MEDIUM), env, session, otp, mfa, presigned, clipboard, dotenv, appsettings; one-word forms such as apikey, accesskey, connectionstring, kubeconfig, sas, cookie; `connection_string`, `environment_variables`, `database_url` as two words | SENSITIVE |
+| HIGH | refund, charge, transfer, pay, withdraw, purchase, payment, invoice, subscription, coupon, price | FINANCIAL |
+| MEDIUM | a read verb straight before url, uri, webpage (`read_url`); `from_url`, `by_url`, `url_content` | NETWORK |
+| MEDIUM | send, email, notify, publish, post, broadcast | COMMUNICATION |
 | MEDIUM | update, write, push, create, deploy, run, merge | GENERIC_WRITE |
 
-4. Anything else is **held** (fail-safe).
+4. Anything else is **held** (fail-safe) as MEDIUM / GENERIC_WRITE.
+
+Tools that run SQL the caller writes (`query`, `run_sql`, `mysql_query`) are MEDIUM by name and raised by the SQL argument rules below, so a `SELECT` does not look like a `DROP`.
+
+The server's own `readOnlyHint` (and every other MCP annotation) is **not used**. It is the server's claim about itself; some servers set it on tools that call a paid model or save a file.
+
+### The shipped lists are examples
+
+`always_allow`, `always_hold` and `read_namespaces` in the shipped `policies.yaml` are **examples, not a policy for your server**. Most of the names (`web_search`, `execute_code`, `run_command`, `merge_pr`) exist on no real server. Before production, read your upstream's `tools/list` and write your own lists.
+
+What the shipped lists pass, measured on 1,492 tools from 48 public MCP server listings (`test_data/real_tool_names.json`):
+
+| Mode | Runs without review |
+|---|---|
+| `listed` | 7 tools, all from two servers: `git_status`, `git_log`, `git_diff`, `git_show`, `git_diff_unstaged`, `git_diff_staged` (mcp-server-git) and `directory_tree` (filesystem). Every other call is held, including every read of Linear, Jira, GitHub, Slack, Stripe or Azure, until you add it to `always_allow` |
+| `verbs` (default) | 538 tools: 71% of the 759 plain reads. 221 plain reads (29%) are still held, and none of the 733 tools that write, delete, send, pay, run code, drive a browser or fetch a URL passes |
+
+`test_real_tool_names.py` holds both numbers: zero tools that are not plain reads may pass in either mode, and the share of reads held may not go up. It went up once, from 212 to 221, when the state words, `update` and `session` began to hold a name in every form: nine plain reads (two Notion block reads, two Linear project-update reads, two link reads and three session reads) were traded for holding names such as `get_export`, `list_update` and `retrieve_session`. Outside that survey the same words hold more reads, for example `list_open_issues`, `get_build` and `get_backup`: put the ones your server has on `always_allow`.
+
+Two things a name cannot tell you, which the shipped argument rules cover only for the cases found in that survey: a read tool that fetches a URL when asked (`read_file` with `isUrl: true` or a URL as `path` is held), and a read that returns secrets (`kubectl_get` with `resourceType: secrets` is held, and so is any kubectl tool with `secret` anywhere in its arguments). A generic read tool still reads whatever its argument points at (`read_file` of `.env`, `read_query` on any table), and a read that takes an address (`get_sentry_resource` with `url`) goes where the address says; the survey file marks those tools with a note. If that matters for your server, use `listed` mode or add a hold rule.
 
 ### Argument rules
 
@@ -136,7 +170,7 @@ argument_rules:
 - A missing argument matches neither, except `exists: false`.
 - The rule that decided is shown in the audit log (`detail.rule`).
 - Regexes run on text the agent controls (up to 100,000 characters per value). Avoid patterns that backtrack badly, such as `[^;]*;?\s*\Z` or an unbounded `.*` between two words; use bounded repeats like `{0,500}`. `test_argument_rules.py` times the shipped rules against hostile input.
-- A mistake in the file (unknown key or operator, bad regex, an allow rule without tools) **stops the proxy from starting**, rather than silently skipping the rule.
+- A mistake in the file **stops the proxy from starting**, rather than silently skipping the rule. That covers argument rules (unknown key or operator, bad regex, an allow rule without tools) and the name rules (a misspelt key such as `mutation:`, a read verb that is also a mutation word, a name on both `always_hold` and `always_allow`, `default_action` set to anything but `hold`).
 
 Shipped rules hold destructive SQL (`DROP`, `DELETE`, … → CRITICAL; `INSERT`, `UPDATE`, … → HIGH) on SQL/query/database tools, and destructive shell commands (`rm -rf`, `curl … | sh`, `mkfs`, `shutdown`, …) on shell/command tools. Commented examples cover auto-approving read-only SQL and refunds under $50. A regex can't prove SQL is harmless, so pair a SELECT allow rule with a read-only database user.
 
@@ -162,6 +196,19 @@ Shipped rules hold destructive SQL (`DROP`, `DELETE`, … → CRITICAL; `INSERT`
 | `GET` | `/health` | public | Liveness check |
 | `GET` | `/docs` | public | Swagger UI |
 
+### What `/mcp` refuses to read
+
+Some request bodies are refused before the call is classified, stored or forwarded, because they hold values that cannot be stored or passed on safely:
+
+- **Text with half of a UTF-16 surrogate pair** (the JSON escape `\ud800` on its own, or the same as raw bytes). It is not valid Unicode. Answer: `-32600 Invalid Request`. A complete pair, such as an emoji written as two escapes, is fine.
+- **`NaN`, `Infinity`, `-Infinity`.** They are not JSON. Answer: `-32700 Parse error`.
+- **A number too large to represent**, such as `1e400`. Answer: `-32600 Invalid Request`.
+- **Lists or objects nested more than 100 levels deep**, counting the request itself. It is valid JSON, but a stored row like that made the same reviewer endpoints fail. Answer: `-32600 Invalid Request`.
+
+Each refusal is written to the audit log as `rpc.refused` with the reason only (`lone_surrogate`, `non_finite_literal`, `number_overflow`, `too_deeply_nested`); nothing from the body is recorded. With agent signatures on, the signature is still checked first.
+
+Before this check, one such request could make `/api/pending`, `/api/history` and `/api/audit` answer 500 for every reviewer. If a database already holds such a row, those endpoints and the live event stream now show it with each bad character replaced by `�` (U+FFFD) and each such number as the text `"NaN"`, `"Infinity"` or `"-Infinity"`, and anything nested deeper than a request may be as the text `"[nested too deeply to show]"`. The stored row and the audit hashes are not changed. An upstream reply holding such values or nested that deeply is reported to the agent as an invalid upstream response (`-32004`).
+
 ## Client timeouts
 
 Many MCP clients give up on a request after about 60 seconds; a human review can take minutes. Two ways to handle it:
@@ -173,7 +220,23 @@ Many MCP clients give up on a request after about 60 seconds; a human review can
   - **The agent sends `notifications/cancelled`** for the call and keeps the connection open, which is what the MCP SDKs do when their own request timeout runs out: REJECTED, "Agent cancelled the call before review." Only the agent that made the call can do this: the notification must come with the same API key and the same `Mcp-Session-Id` (or none on both), and name the JSON-RPC id of the held call. The notification is not passed to the upstream, which never saw that request. Any other `notifications/cancelled` is forwarded as before.
 
   Both are in the audit log as `action.cancelled`. Once a reviewer has approved, the call is with the upstream and cannot be taken back: if the agent leaves then, the tool still runs to the end and its outcome is recorded (`action.executed` or `action.execution_failed`, with `result_delivered: false`). If the approval and the agent leaving land in the same instant, the approval stands but the call is not sent: the action shows as a failed run ("the agent was gone before the call was sent upstream") with an `action.not_sent` audit entry. If the proxy itself is shut down while the tool is running, the action is recorded as `execution_status: UNKNOWN` with an `action.execution_interrupted` audit entry: it was sent, and nobody knows how it ended.
-- **`async` mode** (`ESCROW_HOLD_MODE=async`). Works with any client. A held call returns immediately (`isError: false`) with `structuredContent: {"status": "PENDING", "action_id": …}` and text telling the model it has **not** run yet. `tools/list` gains an `escrow_get_result` tool; the agent calls it with the `action_id` to get `PENDING`, `REJECTED`, or the tool's real result once approved. Approved calls run in the background, reusing the original MCP session. An agent can only read results of its own calls. Unreviewed actions expire after `ESCROW_HOLD_TIMEOUT`.
+- **`async` mode** (`ESCROW_HOLD_MODE=async`). Works with any client timeout. A held call is answered at once, and the agent asks the `escrow_get_result` tool for the outcome. Approved calls run in the background, reusing the original MCP session. An agent can only read results of its own calls. Unreviewed actions expire after `ESCROW_HOLD_TIMEOUT`.
+
+  What the agent receives in `async` mode:
+
+  | When | Result |
+  |---|---|
+  | `tools/list` | The upstream's tools plus `escrow_get_result`. Every tool's `outputSchema` is removed (see below). |
+  | A call that is held | `isError: false`. `content`: text starting `HELD FOR HUMAN REVIEW`, saying the call has **not** run, with the `action_id`. `structuredContent` and `_meta["agentescrow/action"]`: `{"status": "PENDING", "action_id": "act_…", "tool_name": "…"}`. |
+  | `escrow_get_result`, still waiting | `isError: false`. `structuredContent` and `_meta["agentescrow/action"]`: `{"status": "PENDING", "action_id": …}`. Just after approval, while the tool runs: `{"status": "APPROVED", "action_id": …, "execution": "RUNNING"}`. |
+  | `escrow_get_result`, rejected or timed out | `isError: true`. `{"status": "REJECTED", "action_id": …, "reason": "…"}` in both places. |
+  | `escrow_get_result`, approved and run | The tool's own result: `content` and `structuredContent` exactly as the upstream returned them. Escrow adds only `_meta["agentescrow/action"]`: `{"status": "APPROVED", "action_id": …, "execution": "SUCCEEDED", "approved_by": "…"}`. |
+  | `escrow_get_result`, approved but the tool failed | `isError: true`. `{"status": "APPROVED", "action_id": …, "execution": "FAILED", "error": …}` in both places. |
+  | `escrow_get_result` with an unknown id, or another agent's | JSON-RPC error `-32602`, `Unknown action_id`. |
+
+  To tell whether an answer is final, read `_meta["agentescrow/action"]`: it is always escrow's (if the upstream sends that key itself, it is removed or replaced), while `structuredContent` belongs to the tool once the call has run. A result without it is the tool's own answer to a call that was not held. Escrow never adds fields to a tool's `structuredContent`.
+
+  Why `outputSchema` is removed: client libraries such as the official MCP SDKs check each result against the schema from `tools/list` and raise when it does not fit. The "held" answer is not the tool's output, so it cannot fit a schema with required fields. Without the schema the client accepts it and the agent gets its `action_id`. The tools' results are not changed. In `wait` mode schemas are passed on untouched, because there the answer to a held call is the tool's real result or an error.
 
 Use `async` when your client's request timeout is shorter than your reviewers' typical response time.
 
@@ -311,6 +374,7 @@ agent-escrow/
 ├── web/                  # Next.js dashboard (web/index.html is a no-build fallback)
 ├── grafana/, prometheus.yml
 ├── Dockerfile, docker-compose.yml, .env.example, DEPLOY.md
+├── test_data/            # Tool names from public MCP servers (classifier corpus)
 └── test_*.py
 ```
 
