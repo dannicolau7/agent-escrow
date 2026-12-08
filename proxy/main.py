@@ -12,7 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import agent_identity, db, logs, settings
+from . import agent_identity, db, logs, safe_json, settings
 from .auth import api_key_middleware, require_agent
 from .config import classify_tool_call, load_policy
 from .events import broadcast
@@ -171,9 +171,21 @@ async def handle_mcp(request: Request):
     if refusal is not None:
         return refusal
     try:
-        payload = json.loads(raw)
-    except Exception:
-        return _rpc_error(None, -32700, "Parse error")
+        # Refuses text and numbers that cannot be stored or sent on (see safe_json), here at
+        # the door: before the call is classified, stored, audited or forwarded.
+        payload = safe_json.parse_request(raw)
+    except safe_json.RefusedBody as refused:
+        if refused.reason is not None:
+            actor = getattr(request.state, "key_label", None)
+            # The reason only. Nothing from the body goes into the audit log or the log line.
+            db.insert_audit_log(
+                "rpc.refused",
+                actor=actor,
+                ip_address=request.client.host if request.client else None,
+                detail={"reason": refused.reason},
+            )
+            log.warning("rpc.refused", extra={"reason": refused.reason, "actor": actor})
+        return _rpc_error(refused.rpc_id, refused.code, refused.message)
 
     if not isinstance(payload, dict):
         return _rpc_error(None, -32600, "Invalid Request: expected an object")
