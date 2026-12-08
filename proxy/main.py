@@ -19,7 +19,15 @@ from .events import broadcast
 from .forwarder import forward_full
 from .logs import log
 from .notifications import notify_agent_signature, schedule
-from .proxy_engine import RESULT_TOOL, RESULT_TOOL_DEFINITION, expire_async_holds, get_result, process_mcp_call
+from .proxy_engine import (
+    RESULT_TOOL,
+    RESULT_TOOL_DEFINITION,
+    expire_async_holds,
+    get_result,
+    interrupt_running,
+    process_mcp_call,
+    withdraw_cancelled,
+)
 from .routes_ui import router as ui_router
 
 # MCP methods that are passed straight through without escrow.  These are the
@@ -68,6 +76,8 @@ async def lifespan(app: FastAPI):
     sweeper.cancel()
     with contextlib.suppress(asyncio.CancelledError):
         await sweeper
+    # An approved call that is still running upstream gets its "interrupted" record now.
+    await interrupt_running()
 
 
 async def _sweep_expired_holds(interval: float = 15.0) -> None:
@@ -182,6 +192,14 @@ async def handle_mcp(request: Request):
             log.warning("rpc.refused", extra={"method": method, "actor": submitter})
             return _rpc_error(rpc_id, -32601, f"Method not allowed through escrow: {method}")
 
+        if method == "notifications/cancelled":
+            # An agent that gives up on its own held call withdraws it.  The upstream never
+            # saw that request, so there is nothing to tell it.
+            note = payload.get("params")
+            request_id = note.get("requestId") if isinstance(note, dict) else None
+            if withdraw_cancelled(submitter, request.headers.get("mcp-session-id"), request_id, client_ip):
+                return Response(status_code=202)
+
         if method in _AUDITED_PASSTHROUGH:
             db.insert_audit_log(
                 "rpc.forwarded",
@@ -233,7 +251,37 @@ async def handle_mcp(request: Request):
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
-    return await call
+    return await _answer_unless_client_gone(request, call)
+
+
+async def _client_gone(request: Request) -> None:
+    """Return once the client has closed the connection."""
+    while True:
+        message = await request.receive()
+        if message["type"] == "http.disconnect":
+            return
+
+
+async def _answer_unless_client_gone(request: Request, call):
+    """Plain-JSON answer to a tool call, given up as soon as the client disconnects.
+
+    Cancelling the call rejects it if it is still on hold, exactly as on the SSE path.  A
+    call that is already with the upstream is not stopped; its outcome is still recorded.
+    """
+    task = asyncio.ensure_future(call)
+    gone = asyncio.ensure_future(_client_gone(request))
+    try:
+        await asyncio.wait({task, gone}, return_when=asyncio.FIRST_COMPLETED)
+        if not task.done():
+            task.cancel()
+            await asyncio.wait({task})
+        if task.cancelled():
+            return Response(status_code=204)  # nobody is there to read it
+        return task.result()
+    finally:
+        gone.cancel()
+        if not task.done():
+            task.cancel()
 
 
 def _with_result_tool(body: dict) -> dict:
@@ -264,7 +312,9 @@ async def _stream_until_decided(call, progress_token):
     `notifications/progress` messages, which MCP clients can use to reset
     their request timeout.  Without one they are SSE comments that only keep
     proxies and load balancers from closing the connection.  If the client
-    disconnects, the held call is cancelled and its action rejected.
+    disconnects, the held call is cancelled and its action rejected.  The
+    stream also ends when the agent withdraws the call with
+    notifications/cancelled; the final message then says it did not run.
     """
     task = asyncio.ensure_future(call)
     beats = 0
