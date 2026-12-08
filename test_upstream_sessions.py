@@ -21,7 +21,7 @@ from httpx import ASGITransport, AsyncClient
 
 import proxy.forwarder as forwarder_module
 from conftest import wait_until_held
-from proxy import db, logs
+from proxy import db, logs, proxy_engine
 from proxy.main import app
 from proxy.proxy_engine import EXECUTION_WAITERS
 
@@ -463,3 +463,53 @@ def test_start_commands_turn_the_access_log_off_and_keep_graceful_shutdown():
         for line in (ROOT / doc).read_text().splitlines():
             if "uvicorn proxy.main:app" in line:
                 assert "--no-access-log" in line and "--timeout-graceful-shutdown" in line, f"{doc}: {line}"
+
+
+# --- UNKNOWN has two causes, and the agent is told which ---------------------
+# Regression: merging "withdraw a held call when the agent is gone" (interrupted
+# while out, outcome unknown) with this branch (upstream timed out, outcome
+# unknown) left the first cause's message answering for both, so an agent whose
+# call timed out was told the proxy had been interrupted.
+
+
+def _unknown_row(action_id: str, execution_result: dict) -> dict:
+    return {
+        "id": action_id,
+        "status": "APPROVED",
+        "submitted_by": "agent-a",
+        "execution_status": "UNKNOWN",
+        "execution_result": json.dumps(execution_result),
+    }
+
+
+@pytest.mark.parametrize(
+    "stored, says, never_says",
+    [
+        (
+            {"error": proxy_engine._INTERRUPTED_TEXT, "interrupted": True},
+            "proxy was interrupted",
+            "did not answer in time",
+        ),
+        (
+            # Rows written before the marker existed carry only the text.
+            {"error": proxy_engine._INTERRUPTED_TEXT},
+            "proxy was interrupted",
+            "did not answer in time",
+        ),
+        (
+            {"jsonrpc": "2.0", "id": 1, "error": {"code": -32001, "message": "Upstream timed out"}},
+            "did not answer in time",
+            "proxy was interrupted",
+        ),
+    ],
+)
+def test_an_unknown_outcome_names_its_own_cause(monkeypatch, stored, says, never_says):
+    monkeypatch.setattr(proxy_engine.db, "get_action", lambda _id: _unknown_row("act_x", stored))
+
+    out = proxy_engine.get_result(7, "act_x", "agent-a", "agent")["result"]
+    text = out["content"][0]["text"]
+
+    assert out["isError"] is True
+    assert out["structuredContent"]["execution"] == "UNKNOWN"
+    assert says in text
+    assert never_says not in text

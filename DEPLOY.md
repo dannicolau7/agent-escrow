@@ -31,7 +31,8 @@ fly launch --no-deploy                     # uses the Dockerfile
 fly volumes create escrow_data --size 1
 fly secrets set ESCROW_KEYS='…' MCP_UPSTREAM_URL='…' MCP_UPSTREAM_TOKEN='…' ESCROW_AUDIT_KEY='…'
 # Recommended: ESCROW_AUTO_APPROVE=listed, with the upstream's read-only tools added to
-# always_allow in proxy/policies.yaml. The default trusts tool names to mean what they say.
+# always_allow in proxy/policies.yaml (the shipped list is an example and passes almost nothing
+# real). The default trusts tool names to mean what they say.
 # Optional signed audit checkpoints and approval receipts: mount an Ed25519 key as a file and
 # set ESCROW_AUDIT_SIGNING_KEY to its path (see "Signed checkpoints" and "Approval receipts"
 # in README.md).
@@ -45,7 +46,9 @@ Point the agent's MCP client at `https://<host>/mcp` (Streamable HTTP) with head
 
 To make each agent prove itself on every request, register a signing key for it (`python -m proxy.agent_identity keygen PATH --label <agent label>`, run where the database is, or make the pair on the agent's machine and paste the public key into the dashboard as an admin), have the agent sign its requests, and set `ESCROW_AGENT_SIGNATURES=warn`, then `required` once the warnings stop. Behind a proxy that rewrites the `Host` header set `ESCROW_PUBLIC_AUTHORITY` to the host agents call. An agent that cannot sign its own requests runs the signer (`python -m proxy.signer`, or the single `escrow-signer` program where there is no Python) beside it and connects to `http://127.0.0.1:4010/mcp` instead. See "Agent signatures" in the README.
 
-Client request timeouts matter: many clients give up after ~60 s, but a review can take minutes. Either raise the client's timeout above `ESCROW_HOLD_TIMEOUT` (or enable its reset-on-progress option; the proxy sends progress heartbeats), or set `ESCROW_HOLD_MODE=async` so held calls answer immediately and the agent polls `escrow_get_result`. See "Client timeouts" in the README.
+Client request timeouts matter: many clients give up after ~60 s, but a review can take minutes. Either raise the client's timeout above `ESCROW_HOLD_TIMEOUT` (or enable its reset-on-progress option; the proxy sends progress heartbeats), or set `ESCROW_HOLD_MODE=async` so held calls answer immediately and the agent polls `escrow_get_result`. In `wait` mode a call the agent gives up on (it disconnects, or its SDK sends `notifications/cancelled` on timeout) is rejected at once and has to be sent again, so a timeout that is too short shows up as "Agent cancelled the call before review" in the history. In `async` mode `tools/list` shows no `outputSchema` for any tool, so that clients which check results against the schema accept the "held" answer; the README lists exactly what the agent receives. See "Client timeouts" in the README.
+
+Restarting the proxy while an approved call is still running upstream records that action as `execution_status: UNKNOWN` (`action.execution_interrupted` in the audit log). Check with the upstream system whether it ran before anyone repeats it.
 
 If an agent's run ends whenever a reviewer says no, set `ESCROW_REJECTION_STYLE=tool_result`: the rejection then comes back as a tool result marked as an error, with the reviewer's reason, instead of a protocol error that the client library raises as an exception.
 
@@ -67,13 +70,18 @@ If the access log is on anyway, the proxy replaces the key with `[redacted]` bef
 
 ## Policies
 
-Rules live in `proxy/policies.yaml` and are baked into the image. To change them, edit the file and rebuild (`docker compose up -d --build`), or mount your own file over `/app/proxy/policies.yaml`. Policies are read at startup: an invalid file (unknown key or operator, bad regex, an `allow` argument rule without `tools`) makes the proxy refuse to start, and the error names the rule. See README → "Argument rules".
+Rules live in `proxy/policies.yaml` and are baked into the image. To change them, edit the file and rebuild (`docker compose up -d --build`), or mount your own file over `/app/proxy/policies.yaml`. Policies are read at startup: an invalid file (unknown key or operator, bad regex, an `allow` argument rule without `tools`, a read verb that is also a mutation word, a tool on both `always_hold` and `always_allow`) makes the proxy refuse to start, and the error names the rule. See README → "Argument rules".
+
+The shipped `always_allow`, `always_hold` and `read_namespaces` lists are examples. Before production, list your upstream's tools (`tools/list`) and write your own: put its read-only tools on `always_allow` (needed for `ESCROW_AUTO_APPROVE=listed`, which otherwise holds nearly every call), its dangerous ones on `always_hold` with the risk level a reviewer should see, and its name prefix in `read_namespaces` if you stay on `verbs`. In `verbs` mode a read whose name has a word from the hold lists (`list_open_issues`, `get_build`, `get_session`) is held until you put it on `always_allow`. README → "The shipped lists are examples" shows what the shipped lists pass on 48 public servers.
+
+Policy files written for earlier versions still load. Two things changed for them: a held tool is now labelled by the highest-risk matching word list instead of the first, and a file with a misspelt key no longer loads.
 
 ## Operational limits — read before going to production
 
 - **Single instance only.** Held calls wait inside the proxy process, and on startup the proxy rejects every action still marked pending. Run one container with one worker. Scaling out needs a shared store and cross-instance signalling (Postgres `LISTEN/NOTIFY` or Redis), which is not built yet.
 - **Restarts reject pending actions.** Agents receive an error and must retry. Deploy during quiet periods.
 - **Rotating keys** means editing `ESCROW_KEYS` and restarting (which rejects pending actions).
+- **Bodies `/mcp` refuses.** Text that is not valid Unicode (half a surrogate pair), `NaN`/`Infinity`, numbers too large to represent and lists or objects nested more than 100 levels deep are refused with a JSON-RPC error and audited as `rpc.refused`. A database written by a version before this check may hold such a row; the reviewer API shows it with the bad characters (or the too-deep part) replaced instead of failing. See README → "What `/mcp` refuses to read".
 - **Mirrored headers.** A request whose `Mcp-Method` or `Mcp-Name` header disagrees with its body is refused with HTTP 400 and JSON-RPC `-32020`, and so is one that carries any mirrored header without `MCP-Protocol-Version: 2026-07-28` or later. If a proxy, WAF or load balancer in front of AgentEscrow adds or rewrites those two headers, it will cause 400s: have it pass them through untouched, or not set them at all. `Mcp-Param-*` headers are forwarded unchanged and not checked against the body — only the upstream has the schema needed to check them — so **do not route, rate-limit or authorise on `Mcp-Param-*` in front of the proxy**. They also carry tool arguments in cleartext: turn off header logging there, as you already do for query strings. Clients on older MCP revisions send no such headers and are unaffected. See README → "Mirrored headers".
 - **Request body limit.** A body larger than `ESCROW_MAX_BODY_BYTES` (default 4 MiB) gets HTTP 413, audited as `rpc.too_large`. If your tools legitimately take larger arguments, raise it — and raise any `client_max_body_size` (nginx) or equivalent in front of the proxy to match, or that component will answer 413 first. The limit is also what bounds how much one agent can write into the audit log, which is never deleted.
 - **An agent can still fill the review queue.** A call carrying `params.requestState` is never auto-approved, so any agent can turn a read into a pending action and make reviewers work. Nothing runs without a human, but watch `escrow_pending_count` and `escrow_actions_total` on `/metrics` and alert on them: there is no per-agent hold-rate limit yet.

@@ -130,11 +130,16 @@ async def test_unterminated_sentinel_is_refused(client):
     assert _is_mismatch(r)
 
 
-async def test_non_ascii_tool_name_correctly_encoded_passes(client):
-    name = "get_año"  # a read verb, so it does not need a reviewer
+async def test_non_ascii_tool_name_correctly_encoded_passes(client, monkeypatch):
+    monkeypatch.setenv("ESCROW_HOLD_TIMEOUT", "0.2")
+    name = "get_año"
     r = await client.post("/mcp", json=_call(name), headers=_mirrored(**{"Mcp-Name": _encoded(name)}))
-    assert r.status_code == 200
-    assert "result" in r.json()
+    # The header check lets it through.  The classifier then holds it, because a
+    # non-ASCII name is never auto-approved; here nobody approves it in time.
+    assert r.status_code == 200 and not _is_mismatch(r)
+    assert "Escrow Timeout" in r.json()["error"]["message"]
+    held = [row["tool_name"] for row in db.get_resolved_history()]
+    assert held == [name]  # the decoded name reached escrow intact
 
 
 async def test_sentinel_markers_are_case_sensitive(client):
