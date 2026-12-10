@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Agent Escrow: Reviewer</title>
+  <title>Grafton Approvals — Reviewer</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <style>
     @keyframes fadeIn { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: translateY(0); } }
@@ -21,7 +21,8 @@
         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
           d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z"/>
       </svg>
-      <span class="font-semibold tracking-tight">Agent Escrow</span>
+      <span class="font-semibold tracking-tight">Grafton Approvals</span>
+      <span class="hidden sm:inline text-xs text-gray-400 font-mono">agent-escrow</span>
       <span id="badge"
         class="hidden bg-red-600 text-white text-xs font-bold px-2 py-0.5 rounded-full tabular-nums">0</span>
     </div>
@@ -104,7 +105,7 @@
     function askForKey(msg) {
       if (askedForKey) return;
       askedForKey = true;
-      const k = prompt((msg ? msg + '\n\n' : '') + 'Enter your AgentEscrow API key (leave blank if auth is disabled):', apiKey());
+      const k = prompt((msg ? msg + '\n\n' : '') + 'Enter your Grafton Approvals API key (leave blank if auth is disabled):', apiKey());
       if (k !== null) { localStorage.setItem(KEY_STORAGE, k.trim()); askedForKey = false; }
     }
     async function api(path, opts = {}) {

@@ -2,7 +2,7 @@ import type { Metadata } from 'next'
 import './globals.css'
 
 export const metadata: Metadata = {
-  title: 'AgentEscrow: Reviewer',
+  title: 'Grafton Approvals — Reviewer',
   description: 'Human-in-the-loop triage dashboard for autonomous agent tool calls',
 }
 

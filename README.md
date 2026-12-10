@@ -1,5 +1,11 @@
 # AgentEscrow
 
+> Sold as **Grafton Approvals**, which is the name the reviewer dashboard shows.
+> The software, the repository, the CLI, the Docker image and every `ESCROW_*`
+> environment variable keep the name `agent-escrow`, and nothing here is
+> renamed. If you are operating it, this file uses the name you will see in
+> logs and configuration.
+
 A safety proxy that sits between an AI agent and its MCP server. Read-only tool calls go straight through; anything that changes state is held until a human approves or rejects it. Approved calls are then sent to the real MCP server and the agent gets the real result.
 
 ## How it works
