@@ -10,6 +10,7 @@ ESCROW_MODE
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 
 def mode() -> str:
@@ -28,6 +29,26 @@ def hold_timeout() -> float:
         return 300.0
 
 
+DEFAULT_MAX_BODY_BYTES = 4 * 1024 * 1024
+
+
+def max_body_bytes() -> int:
+    """Largest request body an agent may POST (ESCROW_MAX_BODY_BYTES).
+
+    4 MiB by default: the official Python MCP SDK's own limit, and what the real
+    MCP servers in our trials answer 413 for.  Without a limit an agent can write
+    a body of any size into the action row *and* into the hash-chained audit log,
+    which is never deleted.  A value below 1 KiB, or one that is not a number, is
+    a configuration mistake and falls back to the default rather than wedging
+    every request.
+    """
+    try:
+        value = int(os.environ.get("ESCROW_MAX_BODY_BYTES", str(DEFAULT_MAX_BODY_BYTES)))
+    except ValueError:
+        return DEFAULT_MAX_BODY_BYTES
+    return value if value >= 1024 else DEFAULT_MAX_BODY_BYTES
+
+
 def hold_mode() -> str:
     """How a held tools/call is answered.
 
@@ -38,6 +59,8 @@ def hold_mode() -> str:
     "async" answer at once with "held as act_…"; the agent calls the
             escrow_get_result tool to get the outcome.  Works with any client
             timeout.
+            tools/list then shows no outputSchema, because the "held"
+            answer is not the tool's output.
     """
     mode = os.environ.get("ESCROW_HOLD_MODE", "wait").strip().lower()
     return mode if mode in ("wait", "async") else "wait"
@@ -94,6 +117,21 @@ def rejection_style() -> str:
     return style if style in REJECTION_STYLES else "error"
 
 
+def policy_path() -> Path | None:
+    """The operator's own policy file (ESCROW_POLICY_PATH), or None for the shipped one.
+
+    The named file replaces the shipped policy completely.  If it is missing, unreadable or
+    has a mistake in it the proxy refuses to start; it never falls back to the shipped file.
+    """
+    raw = os.environ.get("ESCROW_POLICY_PATH", "").strip()
+    if not raw:
+        return None
+    try:
+        return Path(raw).expanduser()
+    except RuntimeError:  # "~nobody/policy.yaml": no such user
+        return Path(raw)  # not a file that exists, so loading it refuses
+
+
 def public_authority() -> str:
     """The host agents sign, when it is not the Host header this process sees.
 
@@ -137,6 +175,14 @@ def validate_startup() -> None:
     try:
         checkpoint.validate_startup()
     except checkpoint.CheckpointError as exc:
+        raise ConfigError(f"Refusing to start: {exc}.") from exc
+    # In every mode: the policy decides what runs without a person.  Read it now, from where
+    # the operator said it is, and stop if it is missing or wrong.
+    from . import config  # local import to avoid a cycle
+
+    try:
+        config.load_policy()
+    except config.PolicyError as exc:
         raise ConfigError(f"Refusing to start: {exc}.") from exc
     raw_mode = os.environ.get("ESCROW_AUTO_APPROVE", "verbs").strip().lower()
     if raw_mode not in AUTO_APPROVE_MODES:

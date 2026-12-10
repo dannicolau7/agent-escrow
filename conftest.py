@@ -17,6 +17,7 @@ for var in (
     "ESCROW_AUTO_APPROVE",
     "ESCROW_AGENT_SIGNATURES",
     "ESCROW_PUBLIC_AUTHORITY",
+    "ESCROW_POLICY_PATH",
 ):
     os.environ.pop(var, None)
 
@@ -37,3 +38,26 @@ async def wait_until_held(count: int = 1, seconds: float = 5.0) -> None:
             raise AssertionError(f"fewer than {count} call(s) were held for review within {seconds} seconds")
         await asyncio.sleep(0.01)
         waited += 0.01
+
+
+def machine_baseline() -> float:
+    """Seconds this machine takes for a fixed, plainly linear job (regex, split, JSON).
+
+    Speed tests are written as a multiple of this, not in seconds, so they hold the same
+    bar on a fast laptop and on a CI runner that is twice as slow. Best of three, to keep
+    one hiccup from loosening the limit.
+    """
+    import json
+    import re
+    import time
+
+    text = "select x from t where y = 'a b' -- c\n" * 2_700
+    word = re.compile(r"[a-z]+")
+    best = float("inf")
+    for _ in range(3):
+        start = time.perf_counter()
+        for _ in range(20):
+            words = word.findall(text)
+            json.dumps({"w": words, "n": text.lower().split()})
+        best = min(best, time.perf_counter() - start)
+    return best

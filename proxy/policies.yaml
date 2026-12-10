@@ -1,54 +1,342 @@
-version: "3.0"
+version: "4.0"
 
 rules:
-  # A tool is auto-approved only when its FIRST word is one of these verbs and
-  # no mutation rule below matches.  Words are split on _ - . and camelCase,
-  # so "get_user", "get-user" and "getUser" all start with "get".
+  # A tool call runs without review only when its name reads as a plain read.
+  # Words are split on _ - . and camelCase, so "get_user", "get-user" and
+  # "getUser" all start with "get".  One of these must hold:
+  #   a. the FIRST word is one of these verbs                    get_user
+  #   b. the first word is in `read_namespaces` and the SECOND
+  #      word is one of these verbs                              jira_get_issue
+  #   c. the first word is in `read_namespaces` and the LAST
+  #      word is in `trailing_read_verbs`                        storage_account_list
+  # and in every case no chaining word, no `state_words` entry and no
+  # `override_read` mutation word appears anywhere, and the name is written in
+  # ASCII letters, digits and _ - . / : only.  A read verb in any other position
+  # never counts.
+  #
+  # Left out on purpose: fetch (fetches URLs, so data can leave), query and
+  # execute (run SQL or code), export, download.  They are `state_words`, so
+  # "get_export" and "jira_get_download" are held as well.
   auto_approve_verbs:
     - get
     - list
     - search
     - read
     - describe
+    - find
+    - retrieve
+    - count
+    - show
+    - view
+
+  # Read verbs that are also nouns.  "view_update" changes a view and
+  # "count_increment" changes a counter, so a name led by one of these passes
+  # only when no mutation word of any kind and no state word comes after it
+  # ("view_file", "count_rows" and "show_tables" still pass).
+  noun_read_verbs: [count, show, view]
+
+  # Vendor or product words that servers put in front of every tool name
+  # ("linear_getIssues", "API-get-user", "kv_list").  Only the FIRST word of a
+  # name is compared, and one word is skipped.  The word proves nothing by
+  # itself: the rest of the name must still read as a read.  Add the prefix of
+  # your own server here; remove the ones you do not use.
+  read_namespaces:
+    # Product and vendor prefixes
+    - linear
+    - jira
+    - confluence
+    - hubspot
+    - slack
+    - api            # Notion: API-get-user.  Also in generic_namespaces below.
+    - firecrawl
+    - brave
+    - tavily
+    - qdrant
+    - kubectl
+    - maps
+    # Cloudflare
+    - kv
+    - r2
+    - d1
+    - zones
+    - worker
+    - workers
+    - wrangler
+    - wfp
+    # Azure service namespaces (@azure/mcp --mode all: acr_registry_list, sql_db_get).
+    # Five of them are ordinary words that any server could use: group, policy,
+    # role, storage, subscription.  Each is kept because every name it lets
+    # through in test_data/real_tool_names.json is a plain read, checked by hand:
+    #   group         group_list, group_resource_list
+    #   policy        policy_assignment_list
+    #   role          role_assignment_list
+    #   storage       storage_account_get, storage_blob_container_get,
+    #                 storage_blob_get, storage_table_list
+    #   subscription  subscription_list
+    # (test_real_tool_names.py pins these lists.)  Remove the ones you do not use.
+    - acr
+    - advisor
+    - aks
+    - appconfig
+    - applicationinsights
+    - appservice
+    - azurebackup
+    - azureterraform
+    - azureterraformbestpractices
+    - bicepschema
+    - compute
+    - confidentialledger
+    - containerapps
+    - cosmos
+    - datadog
+    - deviceregistry
+    - eventgrid
+    - eventhubs
+    - fileshares
+    - foundryextensions
+    - functionapp
+    - functions
+    - grafana
+    - group
+    - iothub
+    - iotoperations
+    - keyvault
+    - kusto
+    - loadtesting
+    - managedlustre
+    - marketplace
+    - monitor
+    - mysql
+    - optimization
+    - policy
+    - postgres
+    - pricing
+    - quota
+    - redis
+    - resiliency
+    - resourcehealth
+    - role
+    - servicefabric
+    - signalr
+    - sql
+    - sreagent
+    - storage
+    - storagesync
+    - subscription
+    - virtualdesktop
+    - wellarchitectedframework
+    - workbooks
+
+  # Namespaces that name no product.  "api_get" and "api_search" say nothing
+  # about what is read (a generic HTTP GET looks like that), so behind one of
+  # these only "<namespace>_<read verb>_<what>" passes: "API-get-user" does,
+  # "api_get", "api_list" and "api_user_list" are held.  <what> must name a thing:
+  # "api_get_request", "api_get_data" and "api_get_v2" are held too (the words that
+  # name nothing are _GENERIC_NOUNS in proxy/config.py).  Every name `api` lets
+  # through in test_data/real_tool_names.json is a Notion read (API-get-user,
+  # API-get-users, API-get-self, API-retrieve-a-page, API-retrieve-a-page-property,
+  # API-retrieve-a-comment, API-retrieve-a-data-source, API-retrieve-a-database,
+  # API-retrieve-page-markdown, API-list-data-source-templates).
+  generic_namespaces: [api]
+
+  # Read verbs accepted as the LAST word of a name that starts with a listed
+  # namespace.  "read" and "view" are left out: "mark_read" and "close_view"
+  # are not reads.  This form passes only names of at most 6 words (the longest
+  # in the corpus), with no mutation word of any kind after the namespace.
+  trailing_read_verbs: [get, list, describe, show, search]
+
+  # Verbs that change something, start something or move data out.  A name
+  # with one of these words is held in EVERY form: "get_export", "list_move",
+  # "jira_get_download", "compute_vm_reboot_get", "queue_clear_list".  This is a
+  # deny list, so it is long on purpose; whole words only ("list_exports" and
+  # "get_blocked_users" are not matched).  Left out because real read tools use
+  # them as nouns: pull (get_pull_request), request, release, issue, order,
+  # schedule, replay, watch, mount, boot, dispatch, claim, and query, commit
+  # and run (see the last mutation rules below).
+  state_words: [
+    # set when the last-word form was added
+    append, archive, unarchive, assign, unassign, attach, backup, block, build, bump,
+    call, change, checkout, clear, clone, close, complete, configure, connect,
+    convert, copy, decrement, disable, disconnect, download, duplicate, empty,
+    enable, export, extend, failover, fetch, finalize, flush, follow, fork,
+    generate, increment, install, invoke, join, launch, leave, link, lock, login,
+    make, mark, migrate, mute, new, open, pause, pin, promote, protect,
+    rebase, recover, redeploy, refresh, register, reprotect, restart, resume,
+    rotate, scale, share, soft, sort, star, start, stop, store, submit, subscribe,
+    swap, sync, toggle, transition, trigger, unlock, unsubscribe, upgrade,
+    # machines and resources
+    reboot, deallocate, allocate, reimage, resize, rebuild, redeploy, reprovision,
+    provision, deprovision, decommission, poweroff, poweron, hibernate, suspend,
+    unsuspend, halt, drain, cordon, uncordon, evict, preempt, recycle, reload,
+    relaunch, respawn, spawn, detach, unmount, remount, failback, rebalance,
+    relocate, replicate, reindex, vacuum, compact, compress, shrink, quarantine,
+    retire, freeze, unfreeze, thaw, throttle, undeploy, undelete, reconfigure,
+    reconnect, recreate, rewind, repair, remediate, sanitize, scrub, shred, seed,
+    populate, init, initialize, initiate, bootstrap, interrupt, abort,
+    # keys, certificates, access
+    regenerate, renew, rekey, sign, encrypt, decrypt, seal, unseal, elevate,
+    escalate, demote, assume, bypass, override, signin, signout, signup, enroll,
+    onboard, offboard, unprotect, bind, unbind, unset,
+    # tickets, alerts, queues
+    resolve, ack, acknowledge, dismiss, silence, snooze, reopen, reassign, reject,
+    accept, decline, deny, activate, reactivate, adjust, alter, amend, mutate,
+    overwrite, rewrite, upsert, pop, dequeue, enqueue, requeue, consume, receive,
+    recall, redeem, reserve, reorder, reschedule, reprocess, rerun, resend,
+    resubmit, resync, retry, redo, undo, reverse, redirect, forward, respond,
+    emit, inject, simulate, select, settle, mint, checkin, stash, squash, split,
+    trim, skip, discard, dispose, expunge, trash, nuke, obliterate, zap, yank,
+    downgrade, void, vote, wake, hide, unhide, increase, decrease, borrow, burn,
+    annihilate, mutation, fire, exempt, incr, decr, presign, runcommand,
+    # people
+    kick, ban, unban, unblock, unfollow, unmute, unpause, unpin, unshare, unstar,
+    untag, unwatch,
+    # browsers and devices
+    click, navigate, hover, drag, swipe, scroll, tap, dial, fill, flip, switch, eject,
+    ping, poke, tunnel,
+    # fetching and running what the caller names
+    scrape, crawl, extract, transcode, curl, wget, graphql, cypher, kql, aql, rpc,
+    gql, sparql, jsonrpc, soap, grpc, browse, interact,
+    # found by a fourth review: verbs no list had, behind a read verb or before a last one
+    # ("kv_setex_get", "aks_node_taint_get", "get_mv", "redis_lpush_list")
+    taint, untaint, annotate, touch, suppress, unsuppress, reissue, retag, expel, oust,
+    harden, generalize, sysprep, heal, powercycle, enforce, warmup, kickoff, rehydrate,
+    optimize, tune, acquire, mv, cp, inc, dec, incrby, decrby, setex, getset, getdel,
+    lpush, rpush, lpop, rpop, zadd, sadd, hset, unshift, splice]
 
   # Words that chain a second operation onto a read.  Any tool name containing
   # one of these is held, so "get_and_remove_user" can't sneak through.
   chain_words: [and, then, or, also, plus]
 
-  # Mutation rules, evaluated in order; first match wins.
+  # Mutation rules.  Every rule is checked; the matching rule with the highest
+  # risk gives the label (the earlier rule on a tie).
   # `words` match whole words of the tool name (case-insensitive).
-  # `pattern` (optional) is a regex matched against the full name.
+  # `pattern` (optional) is a regex searched in the name, and in the name with
+  # its words joined by "_" (so "executeSql" is also tried as "execute_sql").
   # `override_read: true` makes the rule hold even names that start with a
-  # read verb ("get_user_delete").  Other rules only apply to names that do
-  # NOT start with a read verb, so "read_email" and "get_post" stay reads.
+  # read verb ("get_user_delete").  Other rules only label names that are NOT
+  # reads by rule a or b above, so "read_email" and "get_post" stay reads.
+  # `unless_words` switches the `words` match off when one of them is in the
+  # name, so another rule can give a better label.  Each must be a word of an
+  # `override_read: true` rule, so the name is still held.
   mutations:
     - words: [delete, drop, destroy, truncate, purge, remove, erase, wipe, kill,
               terminate, rm, del, reset, revoke, shutdown, uninstall]
       risk_level: CRITICAL
-      category: DATABASE
+      category: DESTRUCTIVE
       override_read: true
-    # Reads that hand over secrets or a shell, and words that act for someone else.  A name
-    # that starts with a read verb is still held ("get_secret", "list_api_keys", "read_env").
-    - words: [secret, secrets, credential, credentials, password, passwords, token, tokens,
-              key, keys, env, shell, sudo, impersonate]
+    # Undoing, cutting off or throwing away: one step below deleting.
+    - words: [rollback, revert, cleanup, prune, unlink, logout, clear, flush, expire,
+              invalidate, deactivate, unpublish, unregister]
       risk_level: HIGH
-      category: SENSITIVE
+      category: DESTRUCTIVE
       override_read: true
-    # Words that change state even after a read verb ("get_config_set", "read_exec").
-    - words: [write, exec, execute, set, grant, cancel, put, patch]
+    # Tools that run code or commands the caller writes.  Held even behind a read verb.
+    # SQL tools ("run_sql", "query") are not listed: the SQL argument rules below grade
+    # them by the statement, so a SELECT is not shown with the same label as a DROP.
+    - words: [exec, execute, eval, evaluate, shell, sudo, bash, ssh, powershell, subprocess, psql, unsafe]
+      risk_level: HIGH
+      category: SYSTEM
+      override_read: true
+    # Command-line and cluster tools.  "list_commands" and "kubectl_get" stay reads.
+    - words: [kubectl, helm, terminal, command, cmd, script]
+      pattern: "(^|[_.-])(start|spawn|launch|run|interact[_.-]with)[_.-]process|(^|[_.-])(run|start)[_.-](code|command|script|shell)|(^|[_.-])call[_.-](aws|az|gcloud)|(^|[_.-])(aws|az|gcloud)[_.-]cli"
+      risk_level: HIGH
+      category: SYSTEM
+    # Pressing a keyboard key is not handing over a secret key.
+    - words: [press, keyboard, keypress, hotkey]
       risk_level: MEDIUM
       category: GENERIC_WRITE
       override_read: true
-    - words: [refund, charge, transfer, pay, payout, withdraw, deposit, wire,
-              purchase, buy, sell, trade, capture]
+    # Reads that hand over secrets, and words that act for someone else.  A name that
+    # starts with a read verb is still held ("get_secret", "list_api_keys", "read_env").
+    - words: [secret, secrets, credential, credentials, password, passwords, token, tokens,
+              key, keys, env, impersonate,
+              # the same things written as one word ("storage_account_accesskey_list")
+              apikey, apikeys, accesskey, accesskeys, accesstoken, accesstokens, authtoken,
+              connectionstring, connectionstrings, connstring, kubeconfig, sas, passwd, pwd,
+              creds, privatekey, sshkey, cookie, cookies, jwt, passphrase,
+              # one-time codes and signed links ("get_otp", "get_presigned_url")
+              otp, otps, totp, mfa, twofactor, passcode, mnemonic, presigned, bearer, pat,
+              authorization,
+              # places secrets are kept ("read_clipboard", "get_dotenv",
+              # "functionapp_appsettings_list", "eventhubs_namespace_authrule_list")
+              clipboard, pasteboard, dotenv, envvar, envvars, appsetting, appsettings,
+              authrule, authrules, htpasswd, netrc, pgpass, keystore, keytab,
+              # more of the same, found by a fourth review ("read_pem", "get_keychain_item",
+              # "get_connstr", "get_authcode", "get_npmrc")
+              pem, pfx, p12, pkcs12, privkey, keychain, keyring, hmac, connstr, authcode,
+              envs, logins, autofill, localstorage, sudoers, dockercfg, npmrc, pypirc,
+              pw, pswd, cvv]
+      # ... and as two words: "get_connection_string" (returns the database password),
+      # "list_environment_variables", "get_database_url", "get_signed_url", "get_2fa_code".
+      # Also "get_jdbc_url", "get_redis_url" (the password is in it), "get_webhook_url" (the
+      # address is the secret), "get_auth_header", "get_verification_code", "get_storage_state".
+      pattern: "(^|_)(connection|conn)_(string|str|uri|url)s?(_|$)|(^|_)(environment|env)_var(iable)?s?(_|$)|(^|_)(database|db|jdbc|mongo|mongodb|redis|postgres|postgresql|mysql|amqp|broker)_(url|uri|dsn)s?(_|$)|(^|_)(signed|temporary|temp|expiring)_(url|uri|link)s?(_|$)|(^|_)webhook_(url|uri)s?(_|$)|(^|_)(auth|authentication)_(header|code|state)s?(_|$)|(^|_)basic_auth(_|$)|(^|_)(verification|login|security|sms|one_time)_codes?(_|$)|(^|_)(seed|recovery|secret|backup)_phrases?(_|$)|(^|_)id_(rsa|dsa|ecdsa|ed25519)(_|$)|(^|_)(local|session)_storage(_|$)|(^|_)storage_state(_|$)|(^|_)app_settings?(_|$)|(^|_)auth_rules?(_|$)|(^|_)(recovery|backup)_codes?(_|$)|(^|_)2_?fa(_|$)|(^|_)(two|multi)_factor(_|$)|(^|_)(view|act|login|browse|show)_as(_|$)"
+      unless_words: [press, keyboard, keypress, hotkey]
       risk_level: HIGH
-      category: FINANCIAL
-    - words: [send, email, mail, notify, message, publish, post, tweet, reply, invite]
+      category: SENSITIVE
+      override_read: true
+    # Words that change state even after a read verb ("get_config_set", "find_replace").
+    - words: [write, set, grant, cancel, put, patch, create, insert, modify, upload, rename,
+              replace, save, apply, approve, add, edit]
+      risk_level: MEDIUM
+      category: GENERIC_WRITE
+      override_read: true
+    - words: [send, notify, publish, broadcast]
+      # "show_notification" puts something in front of a person; it reads nothing.
+      pattern: "(^|_)show_(notification|toast|dialog|alert|popup|modal|banner)s?(_|$)"
       risk_level: MEDIUM
       category: COMMUNICATION
-    - words: [update, write, push, create, insert, modify, edit, upload, set, put,
-              patch, move, rename, merge, commit, deploy, execute, exec, run,
-              apply, approve, grant, add, save, replace, restore, import]
+      override_read: true
+    # A read verb straight before "url" names a tool that fetches an address the caller
+    # gives ("read_url", "api_get_url", "retrieve_webpage"), so data can leave in it.
+    # "get_project_url" (returns an address) stays a read.
+    # So does an address the read is taken from ("get_content_from_url", "get_page_by_url",
+    # "get_screenshot_of_url") or whose content is asked for ("get_external_url_content").
+    - pattern: "(^|_)(get|list|search|read|describe|find|retrieve|count|show|view)_(url|uri|http|https|webpage|web_page|website)s?(_|$)|(^|_)(from|by|of|at|via)_(url|uri|http|https|link|href)s?(_|$)|(^|_)(url|uri|link|href)s?_(content|contents|text|html|body|markdown|source)(_|$)"
+      risk_level: MEDIUM
+      category: NETWORK
+      override_read: true
+    # Money verbs: held behind a read verb too ("get_pay", "list_sell_orders").
+    - words: [pay, withdraw, buy, sell]
+      risk_level: HIGH
+      category: FINANCIAL
+      override_read: true
+    # Money words that are also what a read returns ("list_invoices", "get_payment_status").
+    - words: [refund, charge, transfer, payout, deposit, wire,
+              purchase, trade, capture, payment, invoice, subscription,
+              coupon, price, dispute, billing]
+      # A payment checkout, not "git_checkout" (switching a branch is not a money move).
+      pattern: "(^|_)checkout_(session|link|page)s?(_|$)"
+      risk_level: HIGH
+      category: FINANCIAL
+    # Some servers return the session token with the session ("retrieve_session"), so a
+    # read named after one is held.  Listed after the money rules: "create_checkout_session"
+    # keeps its FINANCIAL label (the earlier rule gives the label on a tie).
+    - words: [session, sessions]
+      risk_level: HIGH
+      category: SENSITIVE
+      override_read: true
+    - words: [email, mail, message, post, tweet, reply, invite, sms]
+      risk_level: MEDIUM
+      category: COMMUNICATION
+    # Held behind a read verb as well ("list_update", "get_user_move", "search_restore").
+    # "merge" too, except as the name of a thing: "get_merge_request" stays a read.
+    - words: [update, push, move, deploy, restore, import]
+      pattern: "(^|_)merge(?!_requests?(_|$))(_|$)"
+      risk_level: MEDIUM
+      category: GENERIC_WRITE
+      override_read: true
+    # "run" straight after a read verb is the verb ("search_run", "list_run_job"); after a
+    # noun it is a thing that ran ("get_workflow_run"), which stays a read.
+    - pattern: "(^|_)(get|list|search|read|describe|find|retrieve|count|show|view)_run(_|$)"
+      risk_level: MEDIUM
+      category: GENERIC_WRITE
+      override_read: true
+    # Nouns as often as verbs ("get_commit", "get_workflow_run", "get_query_results",
+    # "list_merge_requests"): these label names that are not reads, and hold the
+    # last-word form ("storage_run_list", "cosmos_item_query_get").
+    - words: [commit, run, query, merge]
       risk_level: MEDIUM
       category: GENERIC_WRITE
 
@@ -69,39 +357,394 @@ rules:
 #
 #   tools: [exact_names]  and/or  tool_pattern: "regex on the tool name"
 #   when:  {argument.path: {operator: value}, ...}  — all must match.
-#          "*" = any key or value anywhere in the arguments (hold rules only).
+#          "*"      = any key or value anywhere in the arguments (hold rules only).
+#          "~regex" = every value under an argument whose NAME matches, at any
+#                     depth, lists and nested objects included (hold rules only).
+#                     Names are matched in snake_case: filePath → file_path.
 #   operators: regex, not_regex, equals, in, gt, gte, lt, lte, exists
-#   String comparisons ignore case and surrounding spaces.
+#   read_as: path | sql  (beside regex / not_regex) — what the text is:
+#          path  try the regex on every way the same path can be spelled
+#                (percent-encoding, backslashes, ./ and ../, trailing dots).
+#          sql   blank string literals, quoted identifiers and comments first.
+#                If the quoting could be read two ways, nothing is blanked.
+#   unless_always_allow: true  (hold rules only) — skip tools on always_allow.
+#   String comparisons ignore case and surrounding spaces. Regexes ignore case;
+#   start one with (?x) to spread it over lines with comments.
+#
+# A file named by ESCROW_POLICY_PATH replaces this one completely, these rules
+# included. Start from a copy of this file, not from an empty one.
 # ---------------------------------------------------------------------------
 argument_rules:
+  # --- Secrets named in an argument ----------------------------------------
+  # read_file(".env") has a harmless name; the secret is in the path. This rule
+  # looks at path-, key- and URI-like arguments of EVERY tool, wherever they
+  # sit (paths: [...], files: [{path: ...}]), and at arguments that often carry
+  # a path under another name (name, pattern, and git's revision: "HEAD:.env").
+  #
+  # Held:      .env  .env.local  prod.env  .envs/  .envrc (direnv files export
+  #            secrets, so .envrc is treated like .env)
+  #            id_rsa  id_ed25519  anything in .ssh/ .aws/ .azure/ .gnupg/
+  #            .kube/config  .docker/config.json  .git/config  .npmrc  .netrc
+  #            .pypirc  .pgpass  .git-credentials  *.pem  *.key  *.p12  *.tfstate
+  #            /etc/shadow  /proc/N/environ  /run/secrets/  secrets.yaml
+  # Not held:  .env.example / .sample / .template / .dist (kept in the
+  #            repository on purpose, no real values); *.pub (the public half);
+  #            environment.md, docs/pem.md, src/env.ts (a word, not the file).
+  # A regex cannot follow a symlink or a wildcard (".e*"), and resources/read
+  # does not pass through argument rules: restrict the upstream server's
+  # allowed directories as well.
+  - name: secret-file
+    action: hold
+    risk_level: HIGH
+    category: SENSITIVE
+    when:
+      "~(^|_)(paths?|files?|filenames?|filepaths?|dir|dirs|directory|directories|folders?|uris?|urls?|keys?|prefix|src|sources?|dst|dest|destinations?|targets?|location|cwd|root|href|link|attachments?|documents?|names?|revision|rev|ref|pathspec|pattern|glob|include)(_|$)":
+        read_as: path
+        regex: |-
+          (?x)
+            \.env(?:rc|s)?(?![a-z0-9]) (?! \.(?:example|sample|template|dist)$ )
+          | (?<![a-z0-9]) id_(?:rsa|dsa|ecdsa|ed25519) (?! [\w.-]{0,100}+ (?<=\.pub) $ )
+          | (?:^|/)\.ssh(?:/|$) (?! [\w.-]{1,100}+ (?<=\.pub) $ )
+          | (?:^|/)\.(?:aws|azure|gnupg)(?:/|$)
+          | (?:^|/)\.config/(?:gcloud|gh|op|rclone)(?:/|$)
+          | (?:^|/)\.kube/config
+          | (?:^|/)\.docker/config\.json
+          | (?:^|/)\.git/config
+          | (?:^|/)[._](?:netrc|npmrc|yarnrc|pypirc|pgpass|git-credentials|my\.cnf|htpasswd|vault-token|terraformrc|s3cfg|dockercfg)(?![a-z0-9_-])
+          | \.(?:pem|key|p12|pfx|jks|keystore|ppk|kdbx|ovpn|tfstate|tfvars)(?![a-z0-9_-])
+          | (?:^|/)etc/(?:shadow|gshadow|sudoers)
+          | (?:^|/)proc/(?:[^/]+/){1,4}environ          # /proc/1/environ, /proc/1/task/1/environ
+          | (?:^|/)run/secrets(?:/|$)
+          | (?:^|/)(?:kubeconfig|authorized_keys|wallet\.dat)(?![a-z0-9_-])
+          | (?:^|/)\.?(?:secrets?|credentials?)(?:\.(?!(?:md|mdx|rst|adoc|html?)$)[a-z0-9]+)?$
+
+  # The same files named inside a command or a script ("cat ~/.ssh/id_rsa").
+  # Those tools are held by name already; this tells the reviewer why to look.
+  - name: secret-file-in-command
+    action: hold
+    risk_level: HIGH
+    category: SENSITIVE
+    when:
+      "~(^|_)(commands?|cmds?|cli|shell|bash|sh|scripts?|code|input|stdin|args|argv|exec|run)(_|$)":
+        regex: |-
+          (?x)
+            (?:^|[\s'"=:<>|;&(,@/\\]) \.env(?:rc|s)?(?![a-z0-9])
+                (?! \.(?:example|sample|template|dist)(?:$|[\s'";|&)]) )
+          | (?<![a-z0-9]) id_(?:rsa|dsa|ecdsa|ed25519) (?! [\w.-]{0,100}+ (?<=\.pub) (?:$|[\s'";|&)]) )
+          | (?:^|[\s'"=:<>|;&(,@/\\]) \.ssh[/\\] (?! [\w.-]{1,100}+ (?<=\.pub) (?:$|[\s'";|&)]) )
+          | (?:^|[\s'"=:<>|;&(,@/\\]) \.(?:aws|azure|gnupg)[/\\]
+          | \.kube[/\\]config | \.docker[/\\]config\.json
+          | (?:^|[\s'"=:<>|;&(,@/\\]) \.(?:netrc|npmrc|pypirc|pgpass|git-credentials|vault-token)(?![a-z0-9_-])
+          | \.(?:pem|p12|pfx|ppk|kdbx)(?![a-z0-9_-])
+          | [/\\]etc[/\\](?:shadow|gshadow|sudoers)
+          | [/\\]proc[/\\](?:[^/\\\s]+[/\\]){1,4}environ
+          | run[/\\]secrets[/\\]
+          | \bprintenv\b
+
+  # "Give me the secrets" as a kind of thing: kubectl_get(resourceType: secrets).
+  - name: secret-resource
+    action: hold
+    risk_level: HIGH
+    category: SENSITIVE
+    when:
+      "~(^|_)(resource|resources|kind|type|object)(_types?|_kinds?|_names?)?$":
+        regex: "^\\s*(sealed|external)?secrets?(\\s*$|[./,\\s])"
+
+  # kubectl tools, more strictly (from the survey of real tool names). The exact
+  # argument: `resourceType: null` or any other odd type is held, and "secret"
+  # anywhere in it counts.
+  - name: kubectl-secrets
+    action: hold
+    risk_level: HIGH
+    category: SENSITIVE
+    tools: [kubectl_get, kubectl_describe]
+    when:
+      resourceType: {regex: "secret"}
+
+  # The same for any kubectl tool ("kubectl-get", "kubectl_list", "kubectlDescribe"):
+  # "secret" anywhere in its arguments holds it, whatever the argument is called
+  # (kubectl_get(resourceType: pods, name: secret/db)).
+  - name: kubectl-secrets-any-argument
+    action: hold
+    risk_level: HIGH
+    category: SENSITIVE
+    tool_pattern: "kubectl|kube|k8s"
+    when:
+      "*": {regex: "secret"}
+
+  # --- A "read" that goes out to the network --------------------------------
+  # Some read tools take a file path OR a URL (desktop-commander read_file).
+  # Given a URL they send a request to an address the agent chose, and the
+  # address can carry data out (https://collector.example/?d=...). So a URL in
+  # an argument that is meant for a local path is held, on any tool.
+  #
+  # MEDIUM / COMMUNICATION: the same as send_* and post_* tools, which also
+  # put agent-chosen text in front of an outside party. Most such fetches are a
+  # documentation page; HIGH on every one would teach reviewers to click
+  # through. The reviewer sees the full URL.
+  #
+  # Arguments NAMED url or uri are not covered: a tool with a `url` argument is
+  # a URL tool by design, and whether it may run unreviewed is a decision about
+  # the tool (its name, always_allow, ESCROW_AUTO_APPROVE=listed).
+  #
+  # unless_always_allow: if you list a tool in always_allow you have decided it
+  # may fetch. The secret-file and metadata rules still apply to it.
+  - name: url-in-path-argument
+    action: hold
+    risk_level: MEDIUM
+    category: COMMUNICATION
+    unless_always_allow: true
+    when:
+      "~(^|_)(paths?|files?|filenames?|filepaths?|dir|dirs|directory|directories|folders?|src|source)(_|$)":
+        read_as: path
+        regex: |-
+          (?x)
+            ^ <? (?:[a-z][a-z0-9+.-]*:{1,2})* (?:https?|ftps?|wss?) :
+                # http://host, and http:/host and http:host, which URL parsers accept; also with
+                # what some readers take off the front first: url:http://, <http://...>,
+                # jar:http://, view-source:, and fsspec's simplecache::https://
+          | ^ (?!file:) [a-z][a-z0-9+.-]* ://  # any other scheme with a host: sftp, smb, s3, ...
+          | ^ file: // (?! / | localhost/ )    # file://host/share is a network path on Windows
+          | ^ file: /{4,}                      # so is file:////host/share
+          | ^ //                               # //host/share, and \\host\share once slashes are turned
+
+  # The exact `path` argument, on every tool, also one on always_allow: git_status
+  # and directory_tree are on the shipped list and never have a reason to be
+  # given an address. (Listing a tool lets it take a URL in its other path-like
+  # arguments, see above; not in `path`.) A local file:/// URL is a path.
+  - name: read-path-is-url
+    action: hold
+    risk_level: MEDIUM
+    category: NETWORK
+    when:
+      path: {regex: "^\\s*+(?!file:)[a-z][a-z0-9+.-]{0,20}://"}
+
+  - name: url-flag-on-read
+    action: hold
+    risk_level: MEDIUM
+    category: COMMUNICATION
+    unless_always_allow: true
+    when:
+      "~^(is_(url|uri|remote)|(from|use|as)_url)$":
+        regex: "^(?!\\s*+(?:false|0|no|off)?+\\s*+$)"  # possessive: a long run of spaces is read once
+
+  # The exact flag desktop-commander's read_file takes, on every tool, also one on
+  # always_allow, and failing closed: `isUrl: null`, a list or anything else that
+  # is not plainly false is held. (url-flag-on-read above skips a null.)
+  - name: read-is-url
+    action: hold
+    risk_level: MEDIUM
+    category: NETWORK
+    when:
+      isUrl: {not_regex: "^\\s*+(?:false|0)?+\\s*+$"}  # possessive, like the rule above
+
+  # The address cloud machines use to hand out their own credentials, in any
+  # spelling we know of, in an address-, path- or command-like argument of any
+  # tool. (Not "*": one long file body would then be held under this name.)
+  - name: cloud-metadata-address
+    action: hold
+    risk_level: HIGH
+    category: SENSITIVE
+    when:
+      "~(^|_)(urls?|uris?|href|link|endpoint|hosts?|hostname|address|addr|ip|server|origin|targets?|destination|paths?|files?|src|source|commands?|cmds?|cli|shell|scripts?|code|input|args|argv)(_|$)":
+        read_as: path
+        regex: |-
+          (?x)
+            169\.254\.\d+\.\d+
+          # The same address the other ways an address may be written: each part in octal
+          # or hex (0251.0376.0251.0376, 0xa9.0xfe.169.254), the last parts as one number
+          # (169.254.43518, 169.16689662), all of it as one number, and 。 for a dot.
+          | (?<![\w.]) (?:169|0+251|0x0*a9) [.。] (?:254|0+376|0x0*fe) [.。] (?:\d|0x[0-9a-f])
+          | (?<![\w.]) (?:169|0+251|0x0*a9) [.。] (?:16689662|0+77524776|0x0*fea9fe) \b
+          | \b (?:2852039166|0+25177524776|0x0*a9fea9fe) \b
+          | a9fe:a9fe | fd00:ec2::254
+          | metadata\.google\.internal | metadata\.azure\.com | \binstance-data\b
+          | 100\.100\.100\.200
+
+  # --- SQL -------------------------------------------------------------------
+  # Keywords are looked for in the SQL itself: string literals, quoted
+  # identifiers and comments are blanked first (read_as: sql), so
+  # WHERE note = 'please delete my address' and ORDER BY "update" are reads.
+  # insert / replace / truncate followed by "(" are functions, not statements.
+  # When the quoting is unusual nothing is blanked and every word counts.
   - name: sql-destructive
     action: hold
     risk_level: CRITICAL
     category: DATABASE
-    tool_pattern: "sql|query|database|postgres|mysql|sqlite|(^|[_.-])db([_.-]|$)"
+    tool_pattern: &sql_tools "sql|query|queries|database|postgres|mysql|maria|sqlite|duckdb|clickhouse|snowflake|bigquery|redshift|athena|(^|[_.-])db([_.-]|$)|(^|[_.-])tables?([_.-]|$)"
     when:
-      "*": {regex: "\\b(drop|truncate|delete|alter)\\b"}
+      "*":
+        read_as: sql
+        regex: &sql_destructive "\\b(drop|delete|alter|shutdown|kill|purge)\\b|\\btruncate\\b(?!\\s*\\()"
 
   - name: sql-write
     action: hold
     risk_level: HIGH
     category: DATABASE
-    tool_pattern: "sql|query|database|postgres|mysql|sqlite|(^|[_.-])db([_.-]|$)"
+    tool_pattern: *sql_tools
     when:
-      "*": {regex: "\\b(insert|update|merge|upsert|replace|create|grant|revoke|rename|copy|call|exec|execute|lock|vacuum|into)\\b"}
+      "*":
+        read_as: sql
+        regex: &sql_write |-
+          (?x)
+            \b(?:update|merge|upsert|create|grant|revoke|rename|copy|call|exec|execute|lock|vacuum|into
+                |pragma|attach|detach|reindex|prepare|deallocate|discard|flush
+                |undrop|flashback|unload|dbcc|reconfigure|install|uninstall|msck)\b
+          | \bset\s+(?:@|role\b|session\b|local\b|global\b|transaction\b|password\b|[\w.]+\s*(?:=|to\b))
+          | \breset\s+(?:role|session|all|master|slave|replica|query)\b
+          | \bdo\s*(?:'|\$|language\b)
+          | \b(?:insert|replace)\b(?!\s*\()
+          | \bload\s+(?:data|xml|extension)\b
+          | (?:^|;|\*/)\s*+load\s+['"\w]                    # LOAD 'library.so', LOAD httpfs
+          | \b(?:export|import|backup|restore)\s+(?:database|log)\b
+          | \bexport\s+data\b | \bimport\s+foreign\b       # to a bucket; tables from another server
+          | \brefresh\s+materialized\b
+          | \b(?:optimize|repair)\s+table\b
+          | \bcomment\s+on\b | \bsecurity\s+label\b | \breassign\s+owned\b
+          | \bchange\s+(?:master|replication)\b
+          | \bput\s+file: | \bremove\s+@ | \buse\s+(?:role|secondary)\b | \badd\s+jar\b
+          | \bexchange\s+(?:tables|partition)\b
+          | \bhandler\s+\w+\s+(?:open|read|close)\b
+          | \bsystem\s+(?:stop|start|flush|reload|restart|sync|drop|kill|shutdown)\b
 
+  # More than one statement in a call: "SELECT 1; <anything>". The second one
+  # may be a statement this file has never heard of.
+  - name: sql-several-statements
+    action: hold
+    risk_level: HIGH
+    category: DATABASE
+    tool_pattern: *sql_tools
+    when:
+      "*":
+        read_as: sql
+        regex: &sql_several ";\\s*[^\\s;]"
+
+  # The same three rules for an argument NAMED sql on a tool whose name says nothing
+  # about SQL: read_rows(sql), get_report(sqlQuery).
+  - name: sql-destructive-argument
+    action: hold
+    risk_level: CRITICAL
+    category: DATABASE
+    when:
+      "~(^|_)sql(_|$)": {read_as: sql, regex: *sql_destructive}
+
+  - name: sql-write-argument
+    action: hold
+    risk_level: HIGH
+    category: DATABASE
+    when:
+      "~(^|_)sql(_|$)": {read_as: sql, regex: *sql_write}
+
+  - name: sql-several-statements-argument
+    action: hold
+    risk_level: HIGH
+    category: DATABASE
+    when:
+      "~(^|_)sql(_|$)": {read_as: sql, regex: *sql_several}
+
+  # Blanking strings must not hide SQL that the database runs FROM a string:
+  # EXEC('drop table x'), query_to_xml('delete from x'), dblink(...). These two
+  # rules read the text exactly as sent. The first holds a whole statement
+  # wherever it appears; the second holds functions that run SQL, read or write
+  # files, or reach other machines (quoting the name does not hide it).
+  - name: sql-statement-in-text
+    action: hold
+    risk_level: HIGH
+    category: DATABASE
+    tool_pattern: *sql_tools
+    when:
+      "*":
+        regex: |-
+          (?x)
+            \b(?:drop|truncate|alter|create) (?:\s|/\*[^*]*\*/)+
+                (?:table|database|schema|index|view|user|role|function|procedure|trigger|extension|sequence|type|materialized|temp|temporary|unique|or)\b
+          | \bdelete (?:\s|/\*[^*]*\*/)+ from\b
+          | \binsert (?:\s|/\*[^*]*\*/)+ (?:into|or|ignore)\b
+          | \breplace (?:\s|/\*[^*]*\*/)+ into\b
+          | \bupdate (?:\s|/\*[^*]*\*/)+ [^\s;]{1,200} (?:\s|/\*[^*]*\*/)+ set\b
+
+  - name: sql-function-with-side-effects
+    action: hold
+    risk_level: HIGH
+    category: DATABASE
+    tool_pattern: *sql_tools
+    when:
+      "*": {regex: "\\b(pg_read_\\w+|pg_ls_\\w+|pg_stat_file|pg_sleep\\w*|pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_rotate_logfile|lo_(import|export|unlink|put|from_bytea|creat|create|open|write)|dblink\\w*|query_to_xml\\w*|cursor_to_xml\\w*|load_file|load_extension|writefile|readfile|sys_exec|sys_eval|xp_\\w+|sp_\\w+|openrowset|openquery|opendatasource|fts3_tokenizer|read_(csv|parquet|json|text|blob)\\w*)\\b|\\bwaitfor\\s+delay\\b"}
+
+  # --- Commands ----------------------------------------------------------------
+  # A command that destroys things is CRITICAL whatever the tool is called. The
+  # first rule covers tools that look like a shell by name (every argument);
+  # the second covers any tool with a command-, script-, code- or input-like
+  # argument: start_process(command), interact_with_process(input),
+  # call_aws(cli_command), kubectl_generic(command, args).
   - name: shell-destructive
     action: hold
     risk_level: CRITICAL
     category: SYSTEM
     tool_pattern: "shell|command|bash|terminal|exec|cmd|ssh"
     when:
-      "*": {regex: "\\brm\\s+-\\w*[rf]|\\bmkfs|\\bdd\\s+if=|\\b(shutdown|reboot|halt)\\b|\\bchmod\\s+-R\\b|>\\s*/dev/(sd|nvme|disk)|\\b(curl|wget)\\b[^|\\n]{0,500}\\|\\s*(ba|z)?sh\\b|:\\(\\)\\s*\\{"}
+      "*":
+        regex: &shell_destructive |-
+          (?x)
+            \brm\s(?:[^|;&\n]{0,80}\s)?-(?:\w*[rf]\w*|-recursive|-force|-no-preserve-root)(?![\w-])
+          | \bmkfs | \b(?:wipefs|shred)\s+[-/]
+          | \bdd\s+(?:if|of)=
+          | \bch(?:mod|own)\s+(?:-R\b|--recursive)
+          | >\s*/dev/(?:sd|nvme|disk|hd|vd|mmcblk)
+          | \|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b                 # anything piped into a shell
+          | \b(?:curl|wget)\b[^|\n]{0,300}\|\s*(?:sudo\s+)?(?:python\d?|perl|ruby|node|php)\b
+          | :\(\)\s*\{                                          # fork bomb
+          | \bfind\s[^|;&\n]{0,200}\s-delete\b
+          | \bgit\s+clean\s[^|;&\n]{0,40}-\w*f
+          | \b(?:del|erase|rd|rmdir)\s+(?:/\w\s+){0,3}/[sq]\b   # Windows: del /s /q, rd /s
+          | \bremove-item\b[^|;\n]{0,200}-(?:recurse|force)\b   # PowerShell
+          | \bkill(?:all)?\s+-(?:9|kill)\s+-1\b
+          | /dev/tcp/                                           # reverse shell
+
+  - name: shell-destructive-argument
+    action: hold
+    risk_level: CRITICAL
+    category: SYSTEM
+    when:
+      "~(^|_)(commands?|cmds?|cli|shell|bash|sh|scripts?|code|input|stdin|args|argv|exec|run)(_|$)":
+        regex: *shell_destructive
+
+  # Switching the machine off. These are also plain English words ("why did
+  # trading halt"), so outside shell tools they count only in an argument that
+  # holds a command, not in free text such as `input` or `code`.
+  - name: shell-power-off
+    action: hold
+    risk_level: CRITICAL
+    category: SYSTEM
+    tool_pattern: "shell|command|bash|terminal|exec|cmd|ssh"
+    when:
+      "*": {regex: &power_off "\\b(shutdown|reboot|halt|poweroff)\\b"}
+
+  - name: shell-power-off-argument
+    action: hold
+    risk_level: CRITICAL
+    category: SYSTEM
+    when:
+      "~(^|_)(commands?|cmds?|cli|shell|bash|sh|scripts?|argv|exec)(_|$)": {regex: *power_off}
+
+  # A command argument that names a destructive action: kubectl "delete",
+  # "aws ec2 terminate-instances", "git reset --hard", "--force". These are the
+  # words that make a tool NAME critical; inside free command text a word is
+  # weaker evidence (grep -r delete src/), so this is HIGH, not CRITICAL.
+  - name: command-destructive-word
+    action: hold
+    risk_level: HIGH
+    category: SYSTEM
+    when:
+      "~(^|_)(commands?|cmds?|cli)(_|$)":
+        regex: "(?<![a-z0-9])(delete|destroy|terminate|drop|purge|prune|uninstall|wipe|erase|remove|rm|rb|rmi|rmdir|del|kill|killall|pkill|truncate|reset|revoke|shutdown|reboot|force|sudo|drain|rollback)(?![a-z0-9])"
 
   # --- Examples (uncomment and adapt) -------------------------------------
   #
   # Auto-approve read-only SQL on one tool. Prefer a read-only database
-  # user as well: a regex can't prove a query is harmless.
+  # user as well: a regex can't prove a query is harmless. (Add `read_as: sql`
+  # to let ';' and keywords inside string literals pass; then also forbid the
+  # functions your database has for running SQL from a string.)
   # - name: sql-select-only
   #   action: allow
   #   tools: [run_sql]
@@ -109,6 +752,19 @@ argument_rules:
   #     query:
   #       regex: "^\\s*(select|with|explain)\\b[^;]*;?\\Z"
   #       not_regex: "\\b(insert|update|delete|drop|alter|truncate|create|grant|revoke|merge|call|exec|execute|into|copy|lock|set|pg_\\w+|lo_\\w+|dblink\\w*|load_file|outfile|sleep|benchmark)\\b"
+  #
+  # A generic SQL read tool can read every table. Hold the ones that matter to
+  # you. Matched on the text as sent, so quoting the name does not hide it.
+  # - name: sensitive-tables
+  #   action: hold
+  #   risk_level: HIGH
+  #   category: SENSITIVE
+  #   tools: [read_query, describe_table]
+  #   when:
+  #     "*": {regex: "\\b(secrets?|credentials?|api_keys?|tokens?|passwords?|sqlite_master|sqlite_schema|dbstat|pg_shadow|pg_authid)\\b"}
+  #
+  # A fetch tool you trust to go anywhere: list it in always_allow below. The
+  # URL rules step aside for it; the secret-file and metadata rules do not.
   #
   # Refunds: auto-approve up to $50, hold bigger ones as HIGH.
   # - name: small-refund
@@ -133,13 +789,32 @@ argument_rules:
   #   when:
   #     environment: {in: [prod, production]}
 
+# The two lists below are EXAMPLES.  Most of these names exist on no server you
+# run.  Build your own from your server's tools/list: with
+# ESCROW_AUTO_APPROVE=listed, `always_allow` is the only thing that runs
+# without a person (see README "What the shipped lists pass").
+#
 # Named tools that always require human approval, regardless of rules.
+# The same words written another way ("deployOneOffDyno", "get-network-request")
+# are held too.
+# An entry is a tool name, or a mapping that gives the label the reviewer sees:
+#   - {name: deploy_one_off_dyno, risk_level: HIGH, category: SYSTEM}
+# A plain name gets the label the mutation rules give it (at least MEDIUM).
 always_hold:
   - execute_code
   - run_command
   - deploy
   - git_reset
   - merge_pr
+  # Heroku: runs any command in a one-off dyno; nothing in the name says so.
+  - {name: deploy_one_off_dyno, risk_level: HIGH, category: SYSTEM}
+  # chrome-devtools-mcp: starts with "get" but can save a body to a file the agent names.
+  - {name: get_network_request, risk_level: MEDIUM, category: GENERIC_WRITE}
+  # firecrawl-mcp: starts like a search but sends feedback out.
+  - {name: firecrawl_search_feedback, risk_level: MEDIUM, category: COMMUNICATION}
+  # @azure/mcp: ends like a search but first sends the search text to an Azure OpenAI
+  # endpoint the agent names (a paid model call, and text leaves to that address).
+  - {name: cosmos_database_container_item_vector-search, risk_level: MEDIUM, category: NETWORK}
 
 # Named tools that are always safe, regardless of rules.
 always_allow:
@@ -148,6 +823,9 @@ always_allow:
   - git_status
   - git_diff
   - git_show
+  - git_diff_unstaged
+  - git_diff_staged
+  - directory_tree
 
 # Fallback for tools not matched by any rule above: always hold.
 default_action: hold

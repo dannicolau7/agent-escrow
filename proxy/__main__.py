@@ -17,6 +17,8 @@ uvicorn.run(
     host=os.environ.get("ESCROW_HOST", "127.0.0.1"),
     port=int(os.environ.get("ESCROW_PORT", "4000")),
     reload=os.environ.get("ESCROW_RELOAD") == "1",
+    # No access log: it would write the ?api_key= of /api/events (the app logs its own events).
+    access_log=False,
     # Held requests would otherwise block shutdown for the whole hold timeout.
     timeout_graceful_shutdown=5,
 )
